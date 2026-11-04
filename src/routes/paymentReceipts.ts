@@ -13,7 +13,7 @@ import {
 } from '../controllers/paymentReceiptController';
 import { authMiddleware } from '../middleware/authMiddleware';
 import { requireRole } from '../middleware/requireRole';
-import upload from '../middleware/uploadMiddleware';
+import { receiptUpload } from '../middleware/uploadMiddleware';
 import { studentAuthMiddleware } from '../middleware/studentAuthMiddleware';
 import { CLASS_ROLES } from '../modules/auth/domain/classRepAccess';
 
@@ -22,10 +22,10 @@ const classRepRoles = requireRole(...CLASS_ROLES);
 
 // Wrap multer so its errors return clean JSON instead of a raw 500
 function handleUpload(req: Request, res: Response, next: NextFunction): void {
-  upload.single('receipt')(req, res, (err) => {
+  receiptUpload.single('receipt')(req, res, (err) => {
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
-        res.status(400).json({ error: 'Receipt image must be under 5 MB' });
+        res.status(400).json({ error: 'That photo is too large (over 10 MB). Take a screenshot of the receipt and upload that instead.' });
       } else {
         res.status(400).json({ error: err.message });
       }

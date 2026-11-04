@@ -10,15 +10,27 @@ import { cacheDeletePrefix } from '../../../utils/cache';
 import { isClassRep } from '../../auth/domain/classRepAccess';
 import { pushNotificationService } from '../../notifications/pushNotificationService';
 import { selectedIds } from '../../../shared/http/selection';
+import { detectImageType, isPdf } from '../../../shared/http/imageType';
+
+type ImageUploader = (buffer: Buffer, folder: string) => Promise<{ url: string; publicId: string }>;
 
 const MAX_EXPORT_ROWS = 10_000;
 
 export class PaymentReceiptService {
-  constructor(private readonly repository: PaymentReceiptRepository) { }
+  constructor(
+    private readonly repository: PaymentReceiptRepository,
+    private readonly uploadImage: ImageUploader = uploadImageBuffer,
+  ) { }
 
   async submit(input: { eventId?: string; level?: string; file?: Express.Multer.File }, student: NonNullable<Express.Request['student']>) {
     if (!input.eventId) throw badRequest('eventId is required');
     if (!input.file) throw badRequest('Payment receipt image is required');
+    if (isPdf(input.file.buffer)) {
+      throw badRequest('Please upload a photo or screenshot of the receipt, not a PDF. Refresh the page and try again; it converts PDFs for you.');
+    }
+    if (!detectImageType(input.file.buffer)) {
+      throw badRequest('We could not read that file as a picture. Take a screenshot of your receipt and upload the screenshot.');
+    }
 
     const fullName = student.fullName.trim();
     const matricNumber = student.matricNumber.trim().toUpperCase();
@@ -36,9 +48,14 @@ export class PaymentReceiptService {
 
     let uploaded;
     try {
-      uploaded = await uploadImageBuffer(input.file.buffer, 'payment-receipts');
-    } catch {
-      throw new AppError(500, 'Failed to upload receipt image. Please try again.');
+      uploaded = await this.uploadImage(input.file.buffer, 'payment-receipts');
+    } catch (error) {
+      logger.error('[receipts] image storage upload failed', {
+        error: error instanceof Error ? error.message : (error as { message?: string })?.message ?? String(error),
+        httpCode: (error as { http_code?: number })?.http_code,
+        bytes: input.file.size, mimetype: input.file.mimetype, matricNumber, eventId: input.eventId,
+      });
+      throw new AppError(502, 'We could not save your receipt picture just now. Please try again in a minute.');
     }
 
     let receipt;

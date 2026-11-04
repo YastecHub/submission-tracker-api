@@ -1,6 +1,7 @@
 import { v2 as cloudinary } from 'cloudinary';
 import { Readable } from 'stream';
 import logger from './logger';
+import { detectImageType } from '../shared/http/imageType';
 
 if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
   logger.warn('[cloudinary] WARNING: CLOUDINARY_CLOUD_NAME / CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET env vars are not set. Image uploads will fail.');
@@ -18,7 +19,8 @@ export async function uploadImageBuffer(
 ): Promise<{ url: string; publicId: string }> {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
-      { folder, resource_type: 'image' },
+      // HEIC photos are stored as JPG so every browser (and the amount check) can show them.
+      { folder, resource_type: 'image', ...(detectImageType(buffer) === 'heic' ? { format: 'jpg' } : {}) },
       (error, result) => {
         if (error || !result) return reject(error ?? new Error('Cloudinary upload failed'));
         resolve({ url: result.secure_url, publicId: result.public_id });
