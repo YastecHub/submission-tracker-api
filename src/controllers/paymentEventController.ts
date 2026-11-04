@@ -13,6 +13,10 @@ export const createPaymentEvent = created((req) =>
   paymentEventService.create({ ...req.body, userId: req.user!.id })
 );
 
+export const getStudentPayments = ok((req) =>
+  paymentEventService.forStudent(req.student!)
+);
+
 export const getPaymentEventBySlug = ok((req) =>
   paymentEventService.getPublicBySlug(routeParam(req.params.slug))
 );

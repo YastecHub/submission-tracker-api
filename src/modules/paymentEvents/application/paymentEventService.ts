@@ -6,6 +6,7 @@ import { paymentEventRepository, PaymentEventRepository } from '../infrastructur
 import { PICNIC_LEGACY_EVENT_ID, PICNIC_PAYMENT_EVENT_ID } from '../domain/picnic';
 import { pushNotificationService, type PushNotificationService } from '../../notifications/pushNotificationService';
 import { paymentEventChanges } from '../domain/paymentEventChanges';
+import { studentPayments } from '../domain/studentPayments';
 
 export class PaymentEventService {
   constructor(
@@ -117,6 +118,16 @@ export class PaymentEventService {
     }).catch(() => undefined);
 
     return event;
+  }
+
+  /** The student portal's payments page: what's open to pay and what they already sent. */
+  async forStudent(student: { matricNumber: string }, now: Date = new Date()) {
+    const matricNumber = student.matricNumber.trim().toUpperCase();
+    const [open, receipts] = await Promise.all([
+      this.repository.openForStudents(now),
+      this.repository.receiptsForStudent(matricNumber),
+    ]);
+    return studentPayments(open, receipts, now);
   }
 
   async getPublicBySlug(slug: string) {

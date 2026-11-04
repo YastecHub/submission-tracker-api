@@ -1,6 +1,10 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../../../lib/prisma';
 
+const STUDENT_EVENT_SELECT = {
+  id: true, slug: true, title: true, description: true, amount: true, deadline: true, hasTickets: true, isClosed: true,
+} satisfies Prisma.PaymentEventSelect;
+
 export class PaymentEventRepository {
   findPage(params: { skip: number; take: number }) {
     return prisma.paymentEvent.findMany({
@@ -116,6 +120,26 @@ export class PaymentEventRepository {
 
   softDelete(id: string) {
     return prisma.paymentEvent.update({ where: { id }, data: { isDeleted: true } });
+  }
+
+  /** Payments students can still pay, for the student portal. */
+  openForStudents(now: Date) {
+    return prisma.paymentEvent.findMany({
+      where: { isDeleted: false, isClosed: false, deadline: { gt: now } },
+      orderBy: { deadline: 'asc' },
+      take: 50,
+      select: STUDENT_EVENT_SELECT,
+    });
+  }
+
+  /** One student's receipts (newest first), with the payment each belongs to. */
+  receiptsForStudent(matricNumber: string) {
+    return prisma.paymentReceipt.findMany({
+      where: { matricNumber, event: { isDeleted: false } },
+      orderBy: { submittedAt: 'desc' },
+      take: 60,
+      select: { id: true, eventId: true, status: true, note: true, submittedAt: true, event: { select: STUDENT_EVENT_SELECT } },
+    });
   }
 }
 

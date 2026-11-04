@@ -8,7 +8,9 @@ import {
   toggleClosePaymentEvent,
   extendPaymentEvent,
   deletePaymentEvent,
+  getStudentPayments,
 } from '../controllers/paymentEventController';
+import { studentAuthMiddleware } from '../middleware/studentAuthMiddleware';
 import { authMiddleware } from '../middleware/authMiddleware';
 import { requireRole } from '../middleware/requireRole';
 import { CLASS_ROLES } from '../modules/auth/domain/classRepAccess';
@@ -18,6 +20,9 @@ const classRepRoles = requireRole(...CLASS_ROLES);
 
 // Public - student needs to load the payment form
 router.get('/slug/:slug', getPaymentEventBySlug);
+
+// Student portal - every open payment plus the student's own receipts
+router.get('/student', studentAuthMiddleware, getStudentPayments);
 
 // Protected - admin routes
 router.get('/', authMiddleware, classRepRoles, listPaymentEvents);
