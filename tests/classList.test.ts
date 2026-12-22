@@ -61,7 +61,7 @@ test('class list sync: seeds the student list, renames accounts, fills open vote
   const { db, state } = fakeDb();
   const csv = file('matricNumber,fullName,email\n251106026,"OYEBO, Yasir Oladimeji",\n251106001,"ADEGOKE, Adebusola Faith",\n,Jupeb Student,jupeb@x.test\n');
   const result = await syncClassList(db, csv);
-  assert.deepEqual(result, { students: 3, rosterUpdated: 3, accountsRenamed: 1, votersAdded: 2 });
+  assert.deepEqual(result, { students: 3, rosterUpdated: 3, accountsRenamed: 1, votersAdded: 2, numbersAssigned: 0 });
   assert.equal(state.accounts[0].fullName, 'OYEBO, Yasir Oladimeji');
   assert.equal(state.roster.find((row) => row.matricNumber === emailOnlyId('jupeb@x.test'))?.email, 'jupeb@x.test');
   assert.equal(state.roll.filter((row) => row.electionId === 'open').length, 3);
@@ -70,10 +70,102 @@ test('class list sync: seeds the student list, renames accounts, fills open vote
   assert.ok(state.roster.some((row) => row.matricNumber === '251106999'), 'nothing is removed');
 
   const again = await syncClassList(db, csv);
-  assert.deepEqual(again, { students: 3, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0 });
+  assert.deepEqual(again, { students: 3, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0, numbersAssigned: 0 });
 });
 
 test('class list sync refuses an email that already belongs to another student', async () => {
   const { db } = fakeDb();
   await assert.rejects(syncClassList(db, file('matricNumber,fullName,email\n,Jupeb Student,taken@x.test\n')), /already belong/);
+});
+
+/** In-memory tables with the real unique rules, for the move from a placeholder ID to a number. */
+function tableDb(tables: Record<string, any[]>) {
+  const unique: Record<string, string[][]> = {
+    studentAccount: [['matricNumber']], studentRoster: [['matricNumber'], ['email']], studentRegistrationOtp: [['matricNumber']],
+    submission: [['matricNumber', 'eventId']], paymentReceipt: [['matricNumber', 'eventId']],
+    electionVoterRoll: [['electionId', 'matricNumber']], electionVoteRecord: [['electionId', 'matricNumber']],
+    electionCandidate: [], election: [],
+  };
+  const matches = (where: any) => (row: any) => Object.entries(where ?? {}).every(([key, rule]: [string, any]) => {
+    if (rule === null || typeof rule !== 'object') return row[key] === rule;
+    return (!rule.in || rule.in.includes(row[key])) && (!rule.notIn || !rule.notIn.includes(row[key])) && (!rule.gt || row[key] > rule.gt);
+  });
+  const db: any = { $transaction: async (fn: (tx: any) => Promise<void>) => fn(db) };
+  for (const name of Object.keys(unique)) {
+    const rows = (tables[name] ??= []);
+    const check = () => {
+      for (const keys of unique[name]) {
+        const seen = rows.filter((row) => keys.every((key) => row[key] != null)).map((row) => keys.map((key) => row[key]).join('|'));
+        assert.equal(new Set(seen).size, seen.length, `duplicate ${keys.join('+')} in ${name}`);
+      }
+    };
+    const change = (where: any, data: any) => { const found = rows.filter(matches(where)); found.forEach((row) => Object.assign(row, data)); check(); return { count: found.length }; };
+    db[name] = {
+      findMany: async ({ where }: any) => rows.filter(matches(where)).map((row) => ({ ...row })),
+      findUnique: async ({ where }: any) => rows.find(matches(where)) ?? null,
+      update: async ({ where, data }: any) => change(where, data),
+      updateMany: async ({ where, data }: any) => change(where, data),
+      deleteMany: async ({ where }: any) => { for (const row of rows.filter(matches(where))) rows.splice(rows.indexOf(row), 1); },
+      upsert: async ({ where, create, update }: any) => { if (rows.some(matches(where))) change(where, update); else { rows.push({ ...create }); check(); } },
+      createMany: async ({ data }: any) => {
+        const fresh = data.filter((row: any) => !rows.some((other) => unique[name][0].every((key) => other[key] === row[key])));
+        rows.push(...fresh); check();
+        return { count: fresh.length };
+      },
+    };
+  }
+  return db;
+}
+
+const OLD_ID = emailOnlyId('mariam@x.test');
+const NUMBERED = 'matricNumber,fullName,email\n202661639145BGU,"SHIRO, Mariam Oluwatobi",mariam@x.test\n';
+
+test('class list sync: an email-only student given a number keeps one record with everything on it', async () => {
+  const tables: Record<string, any[]> = {
+    studentRoster: [{ id: 'r1', matricNumber: OLD_ID, fullName: 'Mariam', email: 'mariam@x.test' }],
+    studentAccount: [{ id: 'a1', matricNumber: OLD_ID, fullName: 'Mariam', passwordChangedAt: null }],
+    studentRegistrationOtp: [{ matricNumber: OLD_ID }],
+    // She typed her number on a public form once, so that event already has an entry for it.
+    submission: [{ eventId: 'e1', matricNumber: '202661639145BGU' }, { eventId: 'e1', matricNumber: OLD_ID }, { eventId: 'e2', matricNumber: OLD_ID }],
+    paymentReceipt: [{ eventId: 'p1', matricNumber: OLD_ID }],
+    election: [{ id: 'open', status: 'open', closesAt: new Date(Date.now() + 3_600_000) }, { id: 'closed', status: 'closed', closesAt: new Date(0) }],
+    electionVoterRoll: [{ electionId: 'open', matricNumber: OLD_ID, fullName: 'Mariam' }, { electionId: 'closed', matricNumber: OLD_ID, fullName: 'Mariam' }],
+    electionVoteRecord: [{ electionId: 'open', matricNumber: OLD_ID }],
+    electionCandidate: [{ electionId: 'open', matricNumber: OLD_ID }],
+  };
+  const db = tableDb(tables);
+  const csv = file(NUMBERED);
+  const result = await syncClassList(db, csv);
+  assert.deepEqual(result, { students: 1, rosterUpdated: 1, accountsRenamed: 1, votersAdded: 0, numbersAssigned: 1 });
+  assert.deepEqual(tables.studentRoster, [{ id: 'r1', matricNumber: '202661639145BGU', fullName: 'SHIRO, Mariam Oluwatobi', email: 'mariam@x.test' }]);
+  assert.equal(tables.studentAccount.length, 1);
+  assert.equal(tables.studentAccount[0].matricNumber, '202661639145BGU');
+  assert.equal(tables.studentAccount[0].fullName, 'SHIRO, Mariam Oluwatobi');
+  assert.ok(tables.studentAccount[0].passwordChangedAt instanceof Date, 'old sessions end');
+  for (const name of ['paymentReceipt', 'electionVoterRoll', 'electionVoteRecord', 'electionCandidate']) {
+    assert.ok(tables[name].every((row) => row.matricNumber === '202661639145BGU'), name);
+  }
+  assert.equal(tables.electionVoterRoll.length, 2);
+  assert.equal(tables.submission.find((row) => row.eventId === 'e2').matricNumber, '202661639145BGU');
+
+  assert.deepEqual(await syncClassList(db, csv), { students: 1, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0, numbersAssigned: 0 });
+});
+
+test('class list sync: a number already on the student list and voter list is merged, not duplicated', async () => {
+  const tables: Record<string, any[]> = {
+    studentRoster: [{ id: 'r1', matricNumber: OLD_ID, fullName: 'Mariam', email: 'mariam@x.test' }, { id: 'r2', matricNumber: '202661639145BGU', fullName: 'SHIRO, Mariam Oluwatobi', email: null }],
+    election: [{ id: 'open', status: 'open', closesAt: new Date(Date.now() + 3_600_000) }],
+    electionVoterRoll: [{ electionId: 'open', matricNumber: OLD_ID, fullName: 'Mariam' }, { electionId: 'open', matricNumber: '202661639145BGU', fullName: 'SHIRO, Mariam Oluwatobi' }],
+  };
+  await syncClassList(tableDb(tables), file(NUMBERED));
+  assert.deepEqual(tables.studentRoster.map((row) => [row.matricNumber, row.email]), [['202661639145BGU', 'mariam@x.test']]);
+  assert.equal(tables.electionVoterRoll.length, 1);
+});
+
+test('class list sync refuses to merge two accounts for the same student', async () => {
+  const db = tableDb({
+    studentRoster: [{ id: 'r1', matricNumber: OLD_ID, fullName: 'Mariam', email: 'mariam@x.test' }],
+    studentAccount: [{ id: 'a1', matricNumber: OLD_ID, fullName: 'Mariam' }, { id: 'a2', matricNumber: '202661639145BGU', fullName: 'Mariam' }],
+  });
+  await assert.rejects(syncClassList(db, file(NUMBERED)), /two accounts/);
 });
