@@ -49,6 +49,7 @@ export class PaymentEventRepository {
     accountName: string;
     bankName: string;
     deadline: Date;
+    category: string;
     hasTickets: boolean;
     createdBy: string;
   }) {
@@ -96,7 +97,14 @@ export class PaymentEventRepository {
   }
 
   update(id: string, data: Prisma.PaymentEventUpdateInput) {
-    return prisma.paymentEvent.update({ where: { id }, data });
+    const { category } = data;
+    if (typeof category !== 'string') return prisma.paymentEvent.update({ where: { id }, data });
+    // The money already collected moves to the new category with the payment.
+    return prisma.$transaction(async (tx) => {
+      const event = await tx.paymentEvent.update({ where: { id }, data });
+      await tx.transaction.updateMany({ where: { receipt: { eventId: id } }, data: { category } });
+      return event;
+    }, { maxWait: 10_000, timeout: 20_000 });
   }
 
   confirmedReceiptsWithoutTickets(eventId: string) {

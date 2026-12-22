@@ -3,6 +3,8 @@ import { uploadImageBuffer, destroyImage } from '../../../lib/cloudinary';
 import { AppError, badRequest, notFound } from '../../../shared/errors/AppError';
 import { transactionRepository, TransactionRepository, TransactionWithRelations } from '../infrastructure/transactionRepository';
 import { cacheDeletePrefix, cacheGet, cacheSet } from '../../../utils/cache';
+import { naira } from '../../paymentEvents/domain/paymentEventChanges';
+import { normalizeCategory, summarizeCategories, UNCATEGORISED, type LedgerCategory } from '../domain/ledgerCategories';
 
 const AMOUNT_MAX = 10_000_000_000;
 
@@ -32,6 +34,14 @@ function parseAmount(raw: unknown): Prisma.Decimal | null {
   const num = typeof raw === 'string' ? Number(raw) : typeof raw === 'number' ? raw : NaN;
   if (!Number.isFinite(num) || num <= 0 || num >= AMOUNT_MAX) return null;
   return new Prisma.Decimal(num.toFixed(2));
+}
+
+function parseCategory(raw: unknown): string | null {
+  try {
+    return normalizeCategory(raw);
+  } catch (error) {
+    throw badRequest((error as Error).message);
+  }
 }
 
 function parseType(raw: unknown): TransactionType | null {
@@ -122,6 +132,21 @@ export class TransactionService {
     return { balance: totalCredits.minus(totalDebits).toString(), totalCredits: totalCredits.toString(), totalDebits: totalDebits.toString(), transactionCount: count };
   }
 
+  /** Every category of class money and what is left in it. */
+  async categories(): Promise<LedgerCategory[]> {
+    const [totals, paymentCategories] = await Promise.all([this.repository.categoryTotals(), this.repository.paymentCategories()]);
+    return summarizeCategories(totals, paymentCategories);
+  }
+
+  /** Money out may not be more than its category holds. */
+  private async checkFunds(category: string, amount: Prisma.Decimal, excludeId?: string, db?: Prisma.TransactionClient) {
+    const available = await this.repository.categoryBalance(category, excludeId, db);
+    if (amount.lte(available)) return;
+    throw badRequest(available.gt(0)
+      ? `${category} only has ${naira(available)} left, so ${naira(amount)} can't be taken from it.`
+      : `There is no money left in ${category}. Choose another category.`);
+  }
+
   async ledger(query: { page?: string; limit?: string; type?: string; category?: string }) {
     const page = Math.max(1, parseInt(query.page ?? '') || 1);
     const limit = Math.min(100, Math.max(1, parseInt(query.limit ?? '') || 50));
@@ -131,9 +156,9 @@ export class TransactionService {
     const cached = cacheGet<unknown>(cacheKey);
     if (cached) return cached;
     const where: Prisma.TransactionWhereInput = { isDeleted: false, ...(typeFilter ? { type: typeFilter } : {}), ...(category ? { category: { equals: category, mode: Prisma.QueryMode.insensitive } } : {}) };
-    const [transactions, totals] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where)]);
+    const [transactions, totals, categories] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where), this.categories()]);
     const serializedTransactions = transactions.map((t) => serializeTransaction(t, { includeRecorderName: true }));
-    const result = { ...totals, transactions: serializedTransactions, ...groupTransactionsByPaymentEvent(serializedTransactions), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
+    const result = { ...totals, categories, transactions: serializedTransactions, ...groupTransactionsByPaymentEvent(serializedTransactions), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
     cacheSet(cacheKey, result, 10_000);
     return result;
   }
@@ -147,18 +172,20 @@ export class TransactionService {
     return { verified: true, displayName: found.fullName, matricNumber };
   }
 
-  async adminList(query: { page?: string; limit?: string; type?: string; includeDeleted?: string; search?: string }) {
+  async adminList(query: { page?: string; limit?: string; type?: string; includeDeleted?: string; search?: string; category?: string }) {
     const page = Math.max(1, parseInt(query.page ?? '') || 1);
     const limit = Math.min(100, Math.max(1, parseInt(query.limit ?? '') || 50));
     const typeFilter = parseType(query.type);
     const search = (query.search ?? '').trim();
+    const category = (query.category ?? '').trim();
     const where: Prisma.TransactionWhereInput = {
       ...(query.includeDeleted === 'true' ? {} : { isDeleted: false }),
       ...(typeFilter ? { type: typeFilter } : {}),
+      ...(category === UNCATEGORISED ? { category: null } : category ? { category: { equals: category, mode: Prisma.QueryMode.insensitive } } : {}),
       ...(search ? { OR: [{ description: { contains: search, mode: Prisma.QueryMode.insensitive } }, { category: { contains: search, mode: Prisma.QueryMode.insensitive } }] } : {}),
     };
-    const [transactions, totals] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where)]);
-    return { ...totals, transactions: transactions.map((t) => serializeTransaction(t, { includeRecordedBy: true, includeRecorderName: true })), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
+    const [transactions, totals, categories] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where), this.categories()]);
+    return { ...totals, categories, transactions: transactions.map((t) => serializeTransaction(t, { includeRecordedBy: true, includeRecorderName: true })), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
   }
 
   async create(input: Record<string, unknown>, file: Express.Multer.File | undefined, userId: string) {
@@ -166,15 +193,25 @@ export class TransactionService {
     const parsedAmount = parseAmount(input.amount);
     const parsedOccurredAt = parseOccurredAt(input.occurredAt);
     const description = typeof input.description === 'string' ? input.description : '';
-    const category = typeof input.category === 'string' ? input.category : undefined;
     if (!parsedType) throw badRequest('type must be "credit" or "debit"');
     if (!parsedAmount) throw badRequest('amount must be a positive number under 10,000,000,000');
     if (!description || description.trim().length === 0 || description.length > 500) throw badRequest('description is required and must be 1-500 chars');
-    if (category && category.length > 50) throw badRequest('category must be 50 chars or less');
+    const requested = parseCategory(input.category);
+    if (!requested) throw badRequest(parsedType === 'debit' ? 'Choose the category to take the money from.' : 'Choose the category this money goes into.');
     if (!parsedOccurredAt) throw badRequest('occurredAt must be a valid date, not more than 1 day in the future');
 
+    const category = await this.repository.categoryName(requested);
+    // Checked before the picture is uploaded, and again while saving.
+    if (parsedType === 'debit') await this.checkFunds(category, parsedAmount);
+
     const proof = await this.uploadProof(file);
-    const created = await this.repository.create({ type: parsedType, amount: parsedAmount, description: description.trim(), category: category?.trim() || null, occurredAt: parsedOccurredAt, proofUrl: proof.proofUrl, proofPublicId: proof.proofPublicId, recordedBy: userId });
+    const data = { type: parsedType, amount: parsedAmount, description: description.trim(), category, occurredAt: parsedOccurredAt, proofUrl: proof.proofUrl, proofPublicId: proof.proofPublicId, recordedBy: userId };
+    const created = parsedType === 'debit'
+      ? await this.repository.oneAtATime(async (db) => {
+        await this.checkFunds(category, parsedAmount, undefined, db);
+        return this.repository.create(data, db);
+      })
+      : await this.repository.create(data);
     cacheDeletePrefix('ledger:');
     return serializeTransaction(created, { includeRecordedBy: true, includeRecorderName: true });
   }
@@ -199,27 +236,44 @@ export class TransactionService {
       if (description.trim().length === 0 || description.length > 500) throw badRequest('description must be 1-500 chars');
       updates.description = description.trim();
     }
-    if (input.category !== undefined) {
-      const category = String(input.category);
-      if (category.length > 50) throw badRequest('category must be 50 chars or less');
-      updates.category = category.trim() || null;
+    // An old entry can keep the category it has; anything new is checked and tidied.
+    let category = existing.category;
+    if (input.category !== undefined && String(input.category) !== (existing.category ?? '')) {
+      const requested = parseCategory(input.category);
+      if (!requested) throw badRequest('Choose a category.');
+      category = await this.repository.categoryName(requested);
+      updates.category = category;
     }
     if (input.occurredAt !== undefined) {
       const occurredAt = parseOccurredAt(input.occurredAt);
       if (!occurredAt) throw badRequest('occurredAt must be a valid date, not more than 1 day in the future');
       updates.occurredAt = occurredAt;
     }
+    const type = (updates.type as TransactionType | undefined) ?? existing.type;
+    const amount = (updates.amount as Prisma.Decimal | undefined) ?? existing.amount;
+    const moneyChanged = type !== existing.type || !amount.equals(existing.amount) || category !== existing.category;
+    const spendFrom = type === 'debit' && moneyChanged ? category : null;
+    if (type === 'debit' && moneyChanged && !spendFrom) throw badRequest('Choose the category to take the money from.');
+    if (spendFrom) await this.checkFunds(spendFrom, amount, id);
+
+    let oldProof: string | null = null;
     if (file) {
       const proof = await this.uploadProof(file);
       updates.proofUrl = proof.proofUrl;
       updates.proofPublicId = proof.proofPublicId;
-      if (existing.proofPublicId) await destroyImage(existing.proofPublicId);
+      oldProof = existing.proofPublicId;
     } else if (input.removeProof === 'true' && existing.proofPublicId) {
-      await destroyImage(existing.proofPublicId);
+      oldProof = existing.proofPublicId;
       updates.proofUrl = null;
       updates.proofPublicId = null;
     }
-    const updated = await this.repository.update(id, updates);
+    const updated = spendFrom
+      ? await this.repository.oneAtATime(async (db) => {
+        await this.checkFunds(spendFrom, amount, id, db);
+        return this.repository.update(id, updates, db);
+      })
+      : await this.repository.update(id, updates);
+    if (oldProof) await destroyImage(oldProof);
     cacheDeletePrefix('ledger:');
     return serializeTransaction(updated, { includeRecordedBy: true, includeRecorderName: true });
   }

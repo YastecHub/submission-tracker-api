@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { announcementNotificationPayload } from '../src/modules/announcements/domain/announcementNotification';
 import {
   normalizePushEndpoint,
   normalizeStudentPushSubscription,
@@ -10,42 +9,6 @@ import {
   retryAt,
 } from '../src/modules/announcements/application/notificationDeliveryWorker';
 import type { NotificationOutboxRepository } from '../src/modules/announcements/infrastructure/notificationOutboxRepository';
-
-test('creates a bounded notification pointing to the published student article', () => {
-  const result = announcementNotificationPayload({
-    id: 'announcement-id',
-    slug: 'course-update',
-    title: 'Course update',
-    summary: 'A'.repeat(260),
-    priority: 'important',
-    version: 4,
-  });
-  assert.equal(result.url, '/student/news/course-update');
-  assert.equal(result.tag, 'bulletin-announcement-id-4');
-  assert.equal(result.body.length, 240);
-  assert.match(result.body, /…$/);
-});
-
-test('creates an update notification with [Updated] prefix and change note when specified', () => {
-  const result = announcementNotificationPayload(
-    {
-      id: 'announcement-id-2',
-      slug: 'exam-schedule',
-      title: 'Exam Schedule',
-      summary: 'Check the new room allocations for CSC 401.',
-      priority: 'urgent',
-      version: 5,
-    },
-    {
-      isUpdate: true,
-      changeNote: 'Venue moved to Hall B',
-    },
-  );
-  assert.equal(result.title, '[Updated] Exam Schedule');
-  assert.equal(result.tag, 'bulletin-announcement-id-2-5');
-  assert.equal(result.priority, 'urgent');
-  assert.match(result.body, /^Update: Venue moved to Hall B - /);
-});
 
 test('validates and normalizes a browser push subscription with base64url keys', () => {
   const result = normalizeStudentPushSubscription({

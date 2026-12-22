@@ -433,12 +433,12 @@
  *         multipart/form-data:
  *           schema:
  *             type: object
- *             required: [type, amount, description, occurredAt]
+ *             required: [type, amount, description, category, occurredAt]
  *             properties:
  *               type: { type: string, enum: [credit, debit] }
  *               amount: { type: string }
  *               description: { type: string }
- *               category: { type: string }
+ *               category: { type: string, description: 'Category the money goes into or is taken from; money out cannot exceed its balance' }
  *               occurredAt: { type: string, format: date-time }
  *               proof: { type: string, format: binary }
  *     responses:
@@ -465,7 +465,7 @@
  *               type: { type: string, enum: [credit, debit] }
  *               amount: { type: string }
  *               description: { type: string }
- *               category: { type: string }
+ *               category: { type: string, description: 'Category the money goes into or is taken from; money out cannot exceed its balance' }
  *               occurredAt: { type: string, format: date-time }
  *               proof: { type: string, format: binary }
  *               removeProof: { type: boolean }

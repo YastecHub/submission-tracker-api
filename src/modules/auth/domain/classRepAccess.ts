@@ -2,7 +2,7 @@ import { UserRole } from '@prisma/client';
 
 /**
  * Class roles. CR, ACR, Fin Sec and Dev share the same rights across
- * submissions, payments, the ledger and the Bulletin.
+ * submissions, payments and the ledger.
  */
 export const CLASS_ROLES: UserRole[] = ['cr', 'acr', 'fin_sec', 'dev'];
 

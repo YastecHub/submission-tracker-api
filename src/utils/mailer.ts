@@ -22,7 +22,6 @@ const CLASS_REP_FEATURES = `
   <li><strong>Scan or Confirm</strong> - confirm student submissions by scanning their QR code or from the submissions list</li>
   <li><strong>Payment Collections</strong> - collect dues, review receipts, confirm or reject them and scan collection tickets</li>
   <li><strong>Class Ledger</strong> - record money in and out with proof, shown to students on the transparency page</li>
-  <li><strong>Nexium Bulletin</strong> - write, publish and track class announcements</li>
   <li><strong>Export to Excel</strong> - download submission and payment lists anytime</li>
   <li><strong>Push Notifications</strong> - get alerted the moment a student submits, even when you're not on the app</li>
 </ul>
@@ -35,7 +34,7 @@ function appUrl(): string {
 
 function buildEmail(name: string, role: ClassRepRole): string {
   const roleLabel = ROLE_LABELS[role];
-  const intro = 'As a class rep you can manage submissions, payments, the class ledger and the Bulletin.';
+  const intro = 'As a class rep you can manage submissions, payments and the class ledger.';
 
   return `
 <!DOCTYPE html>

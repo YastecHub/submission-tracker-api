@@ -4,6 +4,7 @@ import {
   getLedger,
   verifyMatric,
   listTransactionsAdmin,
+  listLedgerCategories,
   createTransaction,
   updateTransaction,
   deleteTransaction,
@@ -50,6 +51,7 @@ router.post('/transparency/verify-matric', verificationLimiter, studentAuthMiddl
 const classRepRoles = requireRole(...CLASS_ROLES);
 
 router.get('/transactions', authMiddleware, classRepRoles, listTransactionsAdmin);
+router.get('/transactions/categories', authMiddleware, classRepRoles, listLedgerCategories);
 router.post('/transactions', authMiddleware, classRepRoles, handleProofUpload, createTransaction);
 router.patch('/transactions/:id', authMiddleware, classRepRoles, handleProofUpload, updateTransaction);
 router.delete('/transactions/:id', authMiddleware, classRepRoles, deleteTransaction);

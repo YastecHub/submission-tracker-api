@@ -30,64 +30,6 @@ export async function uploadImageBuffer(
   });
 }
 
-export interface BulletinImageUpload {
-  publicId: string;
-  url: string;
-  thumbnailUrl: string;
-  width: number;
-  height: number;
-  bytes: number;
-  format: string;
-}
-
-export async function uploadBulletinImage(buffer: Buffer): Promise<BulletinImageUpload> {
-  const uploaded = await new Promise<{
-    publicId: string;
-    width: number;
-    height: number;
-    bytes: number;
-    format: string;
-  }>((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      {
-        folder: 'nexium-bulletin',
-        resource_type: 'image',
-        unique_filename: true,
-        overwrite: false,
-      },
-      (error, result) => {
-        if (error || !result) return reject(error ?? new Error('Cloudinary upload failed'));
-        resolve({
-          publicId: result.public_id,
-          width: result.width,
-          height: result.height,
-          bytes: result.bytes,
-          format: result.format,
-        });
-      },
-    );
-    Readable.from(buffer).pipe(stream);
-  });
-
-  return {
-    ...uploaded,
-    url: cloudinary.url(uploaded.publicId, {
-      secure: true,
-      transformation: [
-        { width: 1600, crop: 'limit' },
-        { quality: 'auto:good', fetch_format: 'auto' },
-      ],
-    }),
-    thumbnailUrl: cloudinary.url(uploaded.publicId, {
-      secure: true,
-      transformation: [
-        { width: 480, height: 320, crop: 'fill', gravity: 'auto' },
-        { quality: 'auto:eco', fetch_format: 'auto' },
-      ],
-    }),
-  };
-}
-
 export async function destroyImage(publicId: string): Promise<void> {
   try {
     await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });

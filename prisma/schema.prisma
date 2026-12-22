@@ -204,6 +204,8 @@ model PaymentEvent {
   accountName   String
   bankName      String
   deadline      DateTime
+  /// Which category of class money this payment goes into (e.g. "Dues", "Picnic").
+  category      String           @default("Dues")
   hasTickets    Boolean          @default(false)
   isClosed      Boolean          @default(false)
   isDeleted     Boolean          @default(false)
