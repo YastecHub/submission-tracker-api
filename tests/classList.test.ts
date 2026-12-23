@@ -61,7 +61,7 @@ test('class list sync: seeds the student list, renames accounts, fills open vote
   const { db, state } = fakeDb();
   const csv = file('matricNumber,fullName,email\n251106026,"OYEBO, Yasir Oladimeji",\n251106001,"ADEGOKE, Adebusola Faith",\n,Jupeb Student,jupeb@x.test\n');
   const result = await syncClassList(db, csv);
-  assert.deepEqual(result, { students: 3, rosterUpdated: 3, accountsRenamed: 1, votersAdded: 2, numbersAssigned: 0 });
+  assert.deepEqual(result, { students: 3, rosterUpdated: 3, accountsRenamed: 1, votersAdded: 2, numbersAssigned: 0, unmatched: [] });
   assert.equal(state.accounts[0].fullName, 'OYEBO, Yasir Oladimeji');
   assert.equal(state.roster.find((row) => row.matricNumber === emailOnlyId('jupeb@x.test'))?.email, 'jupeb@x.test');
   assert.equal(state.roll.filter((row) => row.electionId === 'open').length, 3);
@@ -70,7 +70,7 @@ test('class list sync: seeds the student list, renames accounts, fills open vote
   assert.ok(state.roster.some((row) => row.matricNumber === '251106999'), 'nothing is removed');
 
   const again = await syncClassList(db, csv);
-  assert.deepEqual(again, { students: 3, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0, numbersAssigned: 0 });
+  assert.deepEqual(again, { students: 3, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0, numbersAssigned: 0, unmatched: [] });
 });
 
 test('class list sync refuses an email that already belongs to another student', async () => {
@@ -136,7 +136,7 @@ test('class list sync: an email-only student given a number keeps one record wit
   const db = tableDb(tables);
   const csv = file(NUMBERED);
   const result = await syncClassList(db, csv);
-  assert.deepEqual(result, { students: 1, rosterUpdated: 1, accountsRenamed: 1, votersAdded: 0, numbersAssigned: 1 });
+  assert.deepEqual(result, { students: 1, rosterUpdated: 1, accountsRenamed: 1, votersAdded: 0, numbersAssigned: 1, unmatched: [] });
   assert.deepEqual(tables.studentRoster, [{ id: 'r1', matricNumber: '202661639145BGU', fullName: 'SHIRO, Mariam Oluwatobi', email: 'mariam@x.test' }]);
   assert.equal(tables.studentAccount.length, 1);
   assert.equal(tables.studentAccount[0].matricNumber, '202661639145BGU');
@@ -148,7 +148,7 @@ test('class list sync: an email-only student given a number keeps one record wit
   assert.equal(tables.electionVoterRoll.length, 2);
   assert.equal(tables.submission.find((row) => row.eventId === 'e2').matricNumber, '202661639145BGU');
 
-  assert.deepEqual(await syncClassList(db, csv), { students: 1, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0, numbersAssigned: 0 });
+  assert.deepEqual(await syncClassList(db, csv), { students: 1, rosterUpdated: 0, accountsRenamed: 0, votersAdded: 0, numbersAssigned: 0, unmatched: [] });
 });
 
 test('class list sync: a number already on the student list and voter list is merged, not duplicated', async () => {
@@ -168,4 +168,49 @@ test('class list sync refuses to merge two accounts for the same student', async
     studentAccount: [{ id: 'a1', matricNumber: OLD_ID, fullName: 'Mariam' }, { id: 'a2', matricNumber: '202661639145BGU', fullName: 'Mariam' }],
   });
   await assert.rejects(syncClassList(db, file(NUMBERED)), /two accounts/);
+});
+
+const JAMB = '202661027065IIU';
+const jambTables = (): Record<string, any[]> => ({
+  studentRoster: [{ id: 'r1', matricNumber: JAMB, fullName: 'AGU, Obinna Michael', email: null }],
+  studentAccount: [{ id: 'a1', matricNumber: JAMB, fullName: 'AGU, Obinna Michael', passwordChangedAt: null }],
+  paymentReceipt: [{ eventId: 'p1', matricNumber: JAMB }],
+  election: [{ id: 'open', status: 'open', closesAt: new Date(Date.now() + 3_600_000) }],
+  electionVoterRoll: [{ electionId: 'open', matricNumber: JAMB, fullName: 'AGU, Obinna Michael' }],
+  electionVoteRecord: [{ electionId: 'open', matricNumber: JAMB }],
+});
+
+test('class list sync: replacing a JAMB number in the file moves the student to the matric number', async () => {
+  const tables = jambTables();
+  const csv = file('matricNumber,fullName,email\n261106530,"AGU, Obinna Michael",\n');
+  const result = await syncClassList(tableDb(tables), csv);
+  assert.equal(result.numbersAssigned, 1);
+  assert.deepEqual(result.unmatched, []);
+  for (const name of ['studentRoster', 'studentAccount', 'paymentReceipt', 'electionVoterRoll', 'electionVoteRecord']) {
+    assert.deepEqual(tables[name].map((row) => row.matricNumber), ['261106530'], name);
+  }
+  assert.equal((await syncClassList(tableDb(tables), csv)).numbersAssigned, 0);
+});
+
+test('class list sync: a JAMB student with an email can change number too', async () => {
+  const tables = jambTables();
+  tables.studentRoster[0].email = 'agu@x.test';
+  const result = await syncClassList(tableDb(tables), file('matricNumber,fullName,email\n261106530,"AGU, Obinna Michael",agu@x.test\n'));
+  assert.equal(result.numbersAssigned, 1);
+  assert.deepEqual(tables.studentRoster.map((row) => [row.matricNumber, row.email]), [['261106530', 'agu@x.test']]);
+});
+
+test('class list sync: a JAMB number that cannot be matched by name is left alone and reported', async () => {
+  const tables = jambTables();
+  const result = await syncClassList(tableDb(tables), file('matricNumber,fullName,email\n261106531,"SOMEONE, Else",\n'));
+  assert.equal(result.numbersAssigned, 0);
+  assert.deepEqual(result.unmatched, [`AGU, Obinna Michael (${JAMB})`]);
+  assert.equal(tables.studentAccount[0].matricNumber, JAMB);
+});
+
+test('class list sync: students still listed with a JAMB number are not touched', async () => {
+  const tables = jambTables();
+  const result = await syncClassList(tableDb(tables), file(`matricNumber,fullName,email\n${JAMB},"AGU, Obinna Michael",\n`));
+  assert.equal(result.numbersAssigned, 0);
+  assert.equal(tables.studentAccount[0].passwordChangedAt, null);
 });

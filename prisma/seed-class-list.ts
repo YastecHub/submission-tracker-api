@@ -19,6 +19,8 @@ async function main(): Promise<void> {
     console.log(`Class list: ${result.students} students in the file`);
     console.log(`  student list entries added or updated: ${result.rosterUpdated}`);
     console.log(`  account names updated:                 ${result.accountsRenamed}`);
+    console.log(`  moved to a new number:                 ${result.numbersAssigned}`);
+    if (result.unmatched.length) console.log(`  JAMB numbers gone from the file, not matched to anyone: ${result.unmatched.join('; ')}`);
     console.log(`  added to open voter lists:             ${result.votersAdded}`);
   } finally {
     await prisma.$disconnect();

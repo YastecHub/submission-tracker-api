@@ -288,7 +288,10 @@ server.on('listening', async () => {
       .catch((error: unknown) => logger.warn('Course catalog sync skipped', { error }));
     // The class list (who can vote) lives in prisma/data/class-list.csv; seed the student list and open elections from it.
     syncClassList(prisma)
-      .then((result) => logger.info(`Class list: ${result.students} students in file, ${result.rosterUpdated} student-list entries added or updated, ${result.accountsRenamed} account names updated, ${result.votersAdded} added to open voter lists`))
+      .then((result) => {
+        logger.info(`Class list: ${result.students} students in file, ${result.rosterUpdated} student-list entries added or updated, ${result.numbersAssigned} moved to a new number, ${result.accountsRenamed} account names updated, ${result.votersAdded} added to open voter lists`);
+        if (result.unmatched.length) logger.warn(`Class list: these JAMB numbers are no longer in the file, and no student with the same name was found: ${result.unmatched.join('; ')}`);
+      })
       .catch((error: unknown) => logger.error('Class list sync failed', { error }));
   } catch (err: unknown) {
     console.log('  \x1b[1mDB:      \x1b[0m\x1b[31m● Connection failed\x1b[0m');

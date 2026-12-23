@@ -26,8 +26,13 @@ export function loadClassList(file = defaultClassListFile()): VoterRow[] {
   return rows;
 }
 
+/** JAMB registration number (e.g. 202661027065IIU), used until a student gets a matric number. */
+const JAMB_PATTERN = /^20\d{10}[A-Z]{2,3}$/;
+
+const nameKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
 /**
- * Moves everything saved under an email-only student's placeholder ID to their real number.
+ * Moves everything saved under a student's temporary ID (email placeholder or JAMB number) to their real number.
  * Where the number already has an entry for the same event or election, that entry is kept.
  */
 async function moveToNumber(tx: Prisma.TransactionClient, from: string, to: string): Promise<void> {
@@ -60,7 +65,9 @@ async function moveToNumber(tx: Prisma.TransactionClient, from: string, to: stri
  *  - existing accounts take the file's spelling of their name;
  *  - every election that hasn't closed gets any new students on its voter list.
  *  - a student who was listed by email only and now has a number in the file keeps the same
- *    record: everything saved under their placeholder ID moves to the number.
+ *    record: everything saved under their placeholder ID moves to the number;
+ *  - a student whose JAMB number was replaced in the file keeps the same record too. They are
+ *    recognised by their name, so change the number and the name in separate deploys.
  * No student is ever removed. Writes only what changed, so repeating it is cheap and safe.
  */
 export async function syncClassList(db: PrismaClient, file = defaultClassListFile()) {
@@ -72,18 +79,32 @@ export async function syncClassList(db: PrismaClient, file = defaultClassListFil
   const placeholders = [...numberByPlaceholder.keys()];
   const oldEntries = placeholders.length ? await db.studentRoster.findMany({ where: { matricNumber: { in: placeholders } }, select: { matricNumber: true } }) : [];
   const moves = oldEntries.map((entry) => ({ from: entry.matricNumber, to: numberByPlaceholder.get(entry.matricNumber)! }));
+
+  // Students whose JAMB number is no longer in the file: the row with the same name has their new number.
+  const replaced = (await db.studentRoster.findMany({ where: { matricNumber: { notIn: matrics } }, select: { matricNumber: true, fullName: true } }))
+    .filter((entry) => JAMB_PATTERN.test(entry.matricNumber));
+  const unmatched: string[] = [];
+  for (const entry of replaced) {
+    const sameName = rows.filter((row) => !row.emailOnly && nameKey(row.fullName) === nameKey(entry.fullName));
+    const sharedName = replaced.filter((other) => nameKey(other.fullName) === nameKey(entry.fullName)).length > 1;
+    if (sameName.length === 1 && !sharedName) moves.push({ from: entry.matricNumber, to: sameName[0].matricNumber });
+    else unmatched.push(`${entry.fullName} (${entry.matricNumber})`);
+  }
+  const numberFor = new Map(moves.map((move) => [move.from, move.to]));
+
   if (moves.length) {
     const owners = new Set((await db.studentAccount.findMany({ where: { matricNumber: { in: moves.flatMap((move) => [move.from, move.to]) } }, select: { matricNumber: true } }))
       .map((account) => account.matricNumber));
-    const doubled = moves.filter((move) => owners.has(move.from) && owners.has(move.to));
-    if (doubled.length) throw new Error(`These students have two accounts, one by email and one by number: ${doubled.map((move) => move.to).join(', ')}`);
+    const doubled = [...new Set(moves.map((move) => move.to))]
+      .filter((to) => [to, ...moves.filter((move) => move.to === to).map((move) => move.from)].filter((id) => owners.has(id)).length > 1);
+    if (doubled.length) throw new Error(`These students have two accounts, one under their old ID and one under their number: ${doubled.join(', ')}`);
   }
 
   const emails = rows.filter((row) => row.email).map((row) => row.email!);
   const emailOwners = emails.length ? await db.studentRoster.findMany({ where: { email: { in: emails } }, select: { email: true, matricNumber: true } }) : [];
   const clashes = emailOwners.filter((owner) => {
     const expected = rows.find((row) => row.email === owner.email)?.matricNumber;
-    return expected !== owner.matricNumber && numberByPlaceholder.get(owner.matricNumber) !== expected;
+    return expected !== owner.matricNumber && numberFor.get(owner.matricNumber) !== expected;
   });
   if (clashes.length) throw new Error(`Class list emails already belong to other students: ${clashes.map((clash) => `${clash.email} (${clash.matricNumber})`).join(', ')}`);
 
@@ -126,5 +147,5 @@ export async function syncClassList(db: PrismaClient, file = defaultClassListFil
     }
   }, { maxWait: 15_000, timeout: 60_000 });
 
-  return { students: rows.length, rosterUpdated: rosterChanges.length, accountsRenamed: renamedAccounts.length, votersAdded, numbersAssigned: moves.length };
+  return { students: rows.length, rosterUpdated: rosterChanges.length, accountsRenamed: renamedAccounts.length, votersAdded, numbersAssigned: moves.length, unmatched };
 }

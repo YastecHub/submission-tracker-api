@@ -236,8 +236,10 @@ export class PaymentReceiptService {
 
   async claim(codeInput: string | undefined, user: Express.Request['user']) {
     if (!codeInput?.trim()) throw badRequest('code is required');
-    const normalized = codeInput.trim().replace(/-/g, '');
-    let receipt = normalized.length === 8 ? await this.repository.findTicketByShortCode(normalized) : await this.repository.findTicketById(normalized);
+    // The QR holds the full receipt id (hyphens included); the typed claim code is its first 8 characters.
+    const code = codeInput.trim().toLowerCase();
+    const shortCode = code.replace(/-/g, '');
+    let receipt = shortCode.length === 8 ? await this.repository.findTicketByShortCode(shortCode) : await this.repository.findTicketById(code);
     if (receipt && !receipt.event.hasTickets) receipt = null;
     if (!receipt) throw notFound('Ticket not found');
     if (receipt.status === 'rejected') throw forbidden('This ticket has been rejected - student should contact a class rep');
