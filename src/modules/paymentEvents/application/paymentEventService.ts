@@ -7,27 +7,12 @@ import { PICNIC_LEGACY_EVENT_ID, PICNIC_PAYMENT_EVENT_ID } from '../domain/picni
 import { pushNotificationService, type PushNotificationService } from '../../notifications/pushNotificationService';
 import { paymentEventChanges } from '../domain/paymentEventChanges';
 import { studentPayments } from '../domain/studentPayments';
-import { cacheDeletePrefix } from '../../../utils/cache';
-import { DEFAULT_CATEGORY, normalizeCategory } from '../../transactions/domain/ledgerCategories';
-import { transactionRepository, type TransactionRepository } from '../../transactions/infrastructure/transactionRepository';
 
 export class PaymentEventService {
   constructor(
     private readonly repository: PaymentEventRepository,
     private readonly notifier: Pick<PushNotificationService, 'broadcastToStudents'> = pushNotificationService,
-    private readonly ledger: Pick<TransactionRepository, 'categoryName'> = transactionRepository,
   ) {}
-
-  /** A payment's category, using the spelling already in the ledger. */
-  private async category(value: unknown): Promise<string | null> {
-    let name: string | null;
-    try {
-      name = normalizeCategory(value);
-    } catch (error) {
-      throw badRequest((error as Error).message);
-    }
-    return name && this.ledger.categoryName(name);
-  }
 
   async list(query: { page?: string; limit?: string }) {
     const page = Math.max(1, parseInt(query.page ?? '') || 1);
@@ -90,7 +75,6 @@ export class PaymentEventService {
     accountName?: string;
     bankName?: string;
     deadline?: string;
-    category?: string;
     hasTickets?: boolean;
     userId: string;
   }) {
@@ -112,8 +96,6 @@ export class PaymentEventService {
     if (Number.isNaN(parsedAmount) || parsedAmount <= 0) throw badRequest('amount must be a positive number');
     if (Number.isNaN(deadline.getTime()) || deadline <= new Date()) throw badRequest('deadline must be a valid future date');
 
-    const category = (await this.category(input.category)) ?? DEFAULT_CATEGORY;
-
     const event = await this.repository.create({
       slug: await uniquePaymentSlug(title),
       title,
@@ -123,7 +105,6 @@ export class PaymentEventService {
       accountName,
       bankName,
       deadline,
-      category,
       hasTickets: !!input.hasTickets,
       createdBy: input.userId,
     });
@@ -178,10 +159,9 @@ export class PaymentEventService {
     const event = await this.repository.findManageableById(id);
     if (!event) throw notFound('Payment event not found');
 
-    const edit = input?.category === undefined ? input ?? {} : { ...input, category: (await this.category(input.category)) ?? '' };
     let changes;
     try {
-      changes = paymentEventChanges(event, edit);
+      changes = paymentEventChanges(event, input ?? {});
     } catch (error) {
       throw badRequest(error instanceof Error ? error.message : 'Invalid payment details');
     }
@@ -189,7 +169,6 @@ export class PaymentEventService {
     if (!Object.keys(updates).length) return event;
 
     const updated = await this.repository.update(id, updates);
-    if (updates.category) cacheDeletePrefix('ledger:');
 
     if (announce.length) {
       void this.notifier.broadcastToStudents({

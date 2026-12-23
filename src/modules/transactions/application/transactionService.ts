@@ -1,10 +1,10 @@
 import { Prisma, TransactionType } from '@prisma/client';
 import { uploadImageBuffer, destroyImage } from '../../../lib/cloudinary';
 import { AppError, badRequest, notFound } from '../../../shared/errors/AppError';
-import { transactionRepository, TransactionRepository, TransactionWithRelations } from '../infrastructure/transactionRepository';
+import { belongsToPayment, transactionRepository, TransactionRepository, TransactionWithRelations } from '../infrastructure/transactionRepository';
 import { cacheDeletePrefix, cacheGet, cacheSet } from '../../../utils/cache';
 import { naira } from '../../paymentEvents/domain/paymentEventChanges';
-import { normalizeCategory, summarizeCategories, UNCATEGORISED, type LedgerCategory } from '../domain/ledgerCategories';
+import { OTHER_MONEY, OTHER_MONEY_TITLE, summarizePayments, type LedgerPayment } from '../domain/ledgerPayments';
 
 const AMOUNT_MAX = 10_000_000_000;
 
@@ -36,14 +36,6 @@ function parseAmount(raw: unknown): Prisma.Decimal | null {
   return new Prisma.Decimal(num.toFixed(2));
 }
 
-function parseCategory(raw: unknown): string | null {
-  try {
-    return normalizeCategory(raw);
-  } catch (error) {
-    throw badRequest((error as Error).message);
-  }
-}
-
 function parseType(raw: unknown): TransactionType | null {
   return raw === 'credit' || raw === 'debit' ? raw : null;
 }
@@ -58,7 +50,7 @@ function parseOccurredAt(raw: unknown): Date | null {
 
 function serializeTransaction(t: TransactionWithRelations, options: { includeRecordedBy?: boolean; includeRecorderName?: boolean } = {}): SerializedTransaction {
   const includeRecorderName = options.includeRecorderName ?? true;
-  const paymentEvent = t.receipt?.event ?? null;
+  const paymentEvent = t.receipt?.event ?? t.paymentEvent ?? null;
   return {
     id: t.id,
     type: t.type,
@@ -81,11 +73,9 @@ function serializeTransaction(t: TransactionWithRelations, options: { includeRec
   };
 }
 
-function sumCredits(transactions: SerializedTransaction[]): string {
-  return transactions.reduce((acc, transaction) => transaction.type === 'credit' ? acc.plus(transaction.amount) : acc, new Prisma.Decimal(0)).toString();
-}
-
-function groupTransactionsByPaymentEvent(transactions: SerializedTransaction[]) {
+/** The page's entries under their payment. Each payment's totals cover the whole ledger, not just this page. */
+function groupTransactionsByPaymentEvent(transactions: SerializedTransaction[], payments: LedgerPayment[]) {
+  const totals = new Map(payments.map((payment) => [payment.id, payment]));
   const groups = new Map<string, { paymentEventId: string; paymentEventTitle: string; paymentEventSlug: string; paymentEventReference: string; transactions: SerializedTransaction[] }>();
   const ungroupedTransactions: SerializedTransaction[] = [];
   for (const transaction of transactions) {
@@ -110,8 +100,10 @@ function groupTransactionsByPaymentEvent(transactions: SerializedTransaction[]) 
       paymentEventTitle: group.paymentEventTitle,
       paymentEventSlug: group.paymentEventSlug,
       paymentEventReference: group.paymentEventReference,
-      totalCollected: sumCredits(group.transactions),
-      transactionCount: group.transactions.length,
+      totalCollected: totals.get(group.paymentEventId)?.moneyIn ?? '0',
+      totalTakenOut: totals.get(group.paymentEventId)?.moneyOut ?? '0',
+      balance: totals.get(group.paymentEventId)?.balance ?? '0',
+      transactionCount: totals.get(group.paymentEventId)?.entries ?? group.transactions.length,
       transactions: group.transactions,
     })),
     ungroupedTransactions,
@@ -132,19 +124,30 @@ export class TransactionService {
     return { balance: totalCredits.minus(totalDebits).toString(), totalCredits: totalCredits.toString(), totalDebits: totalDebits.toString(), transactionCount: count };
   }
 
-  /** Every category of class money and what is left in it. */
-  async categories(): Promise<LedgerCategory[]> {
-    const [totals, paymentCategories] = await Promise.all([this.repository.categoryTotals(), this.repository.paymentCategories()]);
-    return summarizeCategories(totals, paymentCategories);
+  /** Every payment with what came in, what was taken out and what is left. */
+  async payments(): Promise<LedgerPayment[]> {
+    const rows = await this.repository.paymentTotals();
+    const withMoney = [...new Set(rows.map((row) => row.eventId).filter((id): id is string => id !== null))];
+    return summarizePayments(rows, await this.repository.ledgerPayments(withMoney));
   }
 
-  /** Money out may not be more than its category holds. */
-  private async checkFunds(category: string, amount: Prisma.Decimal, excludeId?: string, db?: Prisma.TransactionClient) {
-    const available = await this.repository.categoryBalance(category, excludeId, db);
+  /** The payment money goes to or comes from; id null means other money. */
+  private async payment(value: unknown): Promise<{ id: string | null; title: string } | null> {
+    const id = typeof value === 'string' ? value.trim() : '';
+    if (!id) return null;
+    if (id === OTHER_MONEY) return { id: null, title: OTHER_MONEY_TITLE };
+    const payment = await this.repository.findPayment(id);
+    if (!payment) throw badRequest('That payment no longer exists. Refresh and choose again.');
+    return payment;
+  }
+
+  /** Money out may not be more than what is left in its payment. */
+  private async checkFunds(from: { id: string | null; title: string }, amount: Prisma.Decimal, excludeId?: string, db?: Prisma.TransactionClient) {
+    const available = await this.repository.paymentBalance(from.id ?? OTHER_MONEY, excludeId, db);
     if (amount.lte(available)) return;
     throw badRequest(available.gt(0)
-      ? `${category} only has ${naira(available)} left, so ${naira(amount)} can't be taken from it.`
-      : `There is no money left in ${category}. Choose another category.`);
+      ? `${from.title} only has ${naira(available)} left, so ${naira(amount)} can't be taken from it.`
+      : `There is no money left in ${from.title}. Choose another payment.`);
   }
 
   async ledger(query: { page?: string; limit?: string; type?: string; category?: string }) {
@@ -156,9 +159,9 @@ export class TransactionService {
     const cached = cacheGet<unknown>(cacheKey);
     if (cached) return cached;
     const where: Prisma.TransactionWhereInput = { isDeleted: false, ...(typeFilter ? { type: typeFilter } : {}), ...(category ? { category: { equals: category, mode: Prisma.QueryMode.insensitive } } : {}) };
-    const [transactions, totals, categories] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where), this.categories()]);
+    const [transactions, totals, payments] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where), this.payments()]);
     const serializedTransactions = transactions.map((t) => serializeTransaction(t, { includeRecorderName: true }));
-    const result = { ...totals, categories, transactions: serializedTransactions, ...groupTransactionsByPaymentEvent(serializedTransactions), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
+    const result = { ...totals, payments, transactions: serializedTransactions, ...groupTransactionsByPaymentEvent(serializedTransactions, payments), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
     cacheSet(cacheKey, result, 10_000);
     return result;
   }
@@ -172,20 +175,27 @@ export class TransactionService {
     return { verified: true, displayName: found.fullName, matricNumber };
   }
 
-  async adminList(query: { page?: string; limit?: string; type?: string; includeDeleted?: string; search?: string; category?: string }) {
+  async adminList(query: { page?: string; limit?: string; type?: string; includeDeleted?: string; search?: string; payment?: string }) {
     const page = Math.max(1, parseInt(query.page ?? '') || 1);
     const limit = Math.min(100, Math.max(1, parseInt(query.limit ?? '') || 50));
     const typeFilter = parseType(query.type);
     const search = (query.search ?? '').trim();
-    const category = (query.category ?? '').trim();
+    const payment = (query.payment ?? '').trim();
     const where: Prisma.TransactionWhereInput = {
       ...(query.includeDeleted === 'true' ? {} : { isDeleted: false }),
       ...(typeFilter ? { type: typeFilter } : {}),
-      ...(category === UNCATEGORISED ? { category: null } : category ? { category: { equals: category, mode: Prisma.QueryMode.insensitive } } : {}),
-      ...(search ? { OR: [{ description: { contains: search, mode: Prisma.QueryMode.insensitive } }, { category: { contains: search, mode: Prisma.QueryMode.insensitive } }] } : {}),
+      // Both are OR conditions, so they go under AND rather than overwrite each other.
+      AND: [
+        ...(payment ? [belongsToPayment(payment)] : []),
+        ...(search ? [{ OR: [
+          { description: { contains: search, mode: Prisma.QueryMode.insensitive } },
+          { category: { contains: search, mode: Prisma.QueryMode.insensitive } },
+          { paymentEvent: { is: { title: { contains: search, mode: Prisma.QueryMode.insensitive } } } },
+        ] }] : []),
+      ],
     };
-    const [transactions, totals, categories] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where), this.categories()]);
-    return { ...totals, categories, transactions: transactions.map((t) => serializeTransaction(t, { includeRecordedBy: true, includeRecorderName: true })), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
+    const [transactions, totals, payments] = await Promise.all([this.repository.findPage(where, (page - 1) * limit, limit), this.totals(where), this.payments()]);
+    return { ...totals, payments, transactions: transactions.map((t) => serializeTransaction(t, { includeRecordedBy: true, includeRecorderName: true })), page, limit, totalPages: Math.ceil(totals.transactionCount / limit) };
   }
 
   async create(input: Record<string, unknown>, file: Express.Multer.File | undefined, userId: string) {
@@ -196,19 +206,18 @@ export class TransactionService {
     if (!parsedType) throw badRequest('type must be "credit" or "debit"');
     if (!parsedAmount) throw badRequest('amount must be a positive number under 10,000,000,000');
     if (!description || description.trim().length === 0 || description.length > 500) throw badRequest('description is required and must be 1-500 chars');
-    const requested = parseCategory(input.category);
-    if (!requested) throw badRequest(parsedType === 'debit' ? 'Choose the category to take the money from.' : 'Choose the category this money goes into.');
     if (!parsedOccurredAt) throw badRequest('occurredAt must be a valid date, not more than 1 day in the future');
 
-    const category = await this.repository.categoryName(requested);
+    const payment = await this.payment(input.payment);
+    if (!payment) throw badRequest(parsedType === 'debit' ? 'Choose the payment to take the money from.' : 'Choose the payment this money belongs to.');
     // Checked before the picture is uploaded, and again while saving.
-    if (parsedType === 'debit') await this.checkFunds(category, parsedAmount);
+    if (parsedType === 'debit') await this.checkFunds(payment, parsedAmount);
 
     const proof = await this.uploadProof(file);
-    const data = { type: parsedType, amount: parsedAmount, description: description.trim(), category, occurredAt: parsedOccurredAt, proofUrl: proof.proofUrl, proofPublicId: proof.proofPublicId, recordedBy: userId };
+    const data = { type: parsedType, amount: parsedAmount, description: description.trim(), paymentEventId: payment.id, occurredAt: parsedOccurredAt, proofUrl: proof.proofUrl, proofPublicId: proof.proofPublicId, recordedBy: userId };
     const created = parsedType === 'debit'
       ? await this.repository.oneAtATime(async (db) => {
-        await this.checkFunds(category, parsedAmount, undefined, db);
+        await this.checkFunds(payment, parsedAmount, undefined, db);
         return this.repository.create(data, db);
       })
       : await this.repository.create(data);
@@ -220,7 +229,7 @@ export class TransactionService {
     const existing = await this.repository.findById(id);
     if (!existing) throw notFound('Transaction not found');
     if (existing.receiptId) throw new AppError(409, 'Auto-created transactions from payment receipts cannot be edited directly');
-    const updates: Prisma.TransactionUpdateInput = {};
+    const updates: Prisma.TransactionUncheckedUpdateInput = {};
     if (input.type !== undefined) {
       const parsedType = parseType(input.type);
       if (!parsedType) throw badRequest('type must be "credit" or "debit"');
@@ -236,14 +245,10 @@ export class TransactionService {
       if (description.trim().length === 0 || description.length > 500) throw badRequest('description must be 1-500 chars');
       updates.description = description.trim();
     }
-    // An old entry can keep the category it has; anything new is checked and tidied.
-    let category = existing.category;
-    if (input.category !== undefined && String(input.category) !== (existing.category ?? '')) {
-      const requested = parseCategory(input.category);
-      if (!requested) throw badRequest('Choose a category.');
-      category = await this.repository.categoryName(requested);
-      updates.category = category;
-    }
+    // Entries that say nothing about the payment keep the one they have.
+    const chosen = input.payment === undefined ? null : await this.payment(input.payment);
+    if (input.payment !== undefined && !chosen) throw badRequest('Choose a payment.');
+    if (chosen) updates.paymentEventId = chosen.id;
     if (input.occurredAt !== undefined) {
       const occurredAt = parseOccurredAt(input.occurredAt);
       if (!occurredAt) throw badRequest('occurredAt must be a valid date, not more than 1 day in the future');
@@ -251,9 +256,10 @@ export class TransactionService {
     }
     const type = (updates.type as TransactionType | undefined) ?? existing.type;
     const amount = (updates.amount as Prisma.Decimal | undefined) ?? existing.amount;
-    const moneyChanged = type !== existing.type || !amount.equals(existing.amount) || category !== existing.category;
-    const spendFrom = type === 'debit' && moneyChanged ? category : null;
-    if (type === 'debit' && moneyChanged && !spendFrom) throw badRequest('Choose the category to take the money from.');
+    const moved = !!chosen && chosen.id !== existing.paymentEventId;
+    // Only a change to the money is checked, so old entries can still have other details corrected.
+    const moneyChanged = moved || type !== existing.type || !amount.equals(existing.amount);
+    const spendFrom = type === 'debit' && moneyChanged ? chosen ?? await this.payment(existing.paymentEventId ?? OTHER_MONEY) : null;
     if (spendFrom) await this.checkFunds(spendFrom, amount, id);
 
     let oldProof: string | null = null;

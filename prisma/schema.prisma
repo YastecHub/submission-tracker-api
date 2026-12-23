@@ -204,7 +204,7 @@ model PaymentEvent {
   accountName   String
   bankName      String
   deadline      DateTime
-  /// Which category of class money this payment goes into (e.g. "Dues", "Picnic").
+  /// No longer used: the ledger is kept per payment. Kept so nothing already saved is lost.
   category      String           @default("Dues")
   hasTickets    Boolean          @default(false)
   isClosed      Boolean          @default(false)
@@ -213,6 +213,7 @@ model PaymentEvent {
   creator       User             @relation(fields: [createdBy], references: [id])
   createdAt     DateTime         @default(now())
   receipts      PaymentReceipt[]
+  transactions  Transaction[]
   announcements Announcement[]
 
   @@index([isDeleted, createdAt])
@@ -475,6 +476,10 @@ model Transaction {
   amount        Decimal         @db.Decimal(12, 2)
   description   String
   category      String?
+  /// The payment this money was taken from (money out) or added to (money in recorded by hand).
+  /// Empty for confirmed receipts (they belong to the receipt's payment) and for other money.
+  paymentEventId String?
+  paymentEvent  PaymentEvent?   @relation(fields: [paymentEventId], references: [id], onDelete: SetNull)
   occurredAt    DateTime
   proofUrl      String?
   proofPublicId String?
@@ -491,6 +496,7 @@ model Transaction {
   @@index([isDeleted, occurredAt, createdAt])
   @@index([isDeleted, type, occurredAt])
   @@index([isDeleted, category, occurredAt])
+  @@index([paymentEventId])
   @@index([recordedBy])
 }
 

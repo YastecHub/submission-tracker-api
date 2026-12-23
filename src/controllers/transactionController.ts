@@ -14,8 +14,8 @@ export const listTransactionsAdmin = ok((req) =>
   transactionService.adminList(req.query as Record<string, string>)
 );
 
-export const listLedgerCategories = ok(() =>
-  transactionService.categories()
+export const listLedgerPayments = ok(() =>
+  transactionService.payments()
 );
 
 export const createTransaction = created((req) =>

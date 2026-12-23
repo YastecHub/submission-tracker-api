@@ -53,7 +53,7 @@ export class PaymentReceiptRepository {
       const receipt = await tx.paymentReceipt.findUnique({
         where: { id },
         include: {
-          event: { select: { amount: true, title: true, category: true } },
+          event: { select: { amount: true, title: true } },
           transaction: { select: { id: true, isDeleted: true } },
         },
       });
@@ -73,7 +73,7 @@ export class PaymentReceiptRepository {
 
       if (!wasConfirmed) {
         if (receipt.transaction && receipt.transaction.isDeleted) {
-          await tx.transaction.update({ where: { id: receipt.transaction.id }, data: { isDeleted: false, category: receipt.event.category, occurredAt: now, recordedBy: input.recordedBy } });
+          await tx.transaction.update({ where: { id: receipt.transaction.id }, data: { isDeleted: false, occurredAt: now, recordedBy: input.recordedBy } });
         } else if (!receipt.transaction) {
           await tx.transaction.create({
             data: {
@@ -81,7 +81,7 @@ export class PaymentReceiptRepository {
               // The price the student paid against, even if the payment's price changed since.
               amount: receipt.expectedAmount,
               description: `Payment: ${receipt.event.title} - ${receipt.matricNumber}`,
-              category: receipt.event.category,
+              category: 'Dues',
               occurredAt: now,
               recordedBy: input.recordedBy,
               receiptId: receipt.id,

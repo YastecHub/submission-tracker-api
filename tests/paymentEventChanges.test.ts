@@ -8,7 +8,7 @@ const now = new Date('2026-10-28T20:00:00Z');
 const current = () => ({
   id: 'e1', slug: 'pch-manual', title: 'PCH manual', description: null as string | null, amount: new Prisma.Decimal(6000),
   bankName: 'Moniepoint', accountName: 'Yasir Oyebo', accountNumber: '8143721063',
-  deadline: new Date('2026-10-29T07:00:00Z'), category: 'Dues', hasTickets: false, isDeleted: false, isClosed: false,
+  deadline: new Date('2026-10-29T07:00:00Z'), hasTickets: false, isDeleted: false, isClosed: false,
 });
 
 test('amounts: plain or with commas, positive, up to 2 decimals', () => {

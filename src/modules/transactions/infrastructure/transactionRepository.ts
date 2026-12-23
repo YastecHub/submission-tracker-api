@@ -1,12 +1,21 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../../../lib/prisma';
+import { OTHER_MONEY, type PaymentTotalRow } from '../domain/ledgerPayments';
 
 export type TransactionWithRelations = Prisma.TransactionGetPayload<{
   include: {
     recorder: { select: { name: true; role: true } };
     receipt: { include: { event: { select: { id: true; slug: true; title: true } } } };
+    paymentEvent: { select: { id: true; slug: true; title: true } };
   };
 }>;
+
+/** Entries that belong to one payment (or to none of them, for "other"). */
+export function belongsToPayment(id: string): Prisma.TransactionWhereInput {
+  return id === OTHER_MONEY
+    ? { receiptId: null, paymentEventId: null }
+    : { OR: [{ receipt: { is: { eventId: id } } }, { receiptId: null, paymentEventId: id }] };
+}
 
 export class TransactionRepository {
   findPage(where: Prisma.TransactionWhereInput, skip: number, take: number) {
@@ -15,7 +24,7 @@ export class TransactionRepository {
       orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
       skip,
       take,
-      include: { recorder: { select: { name: true, role: true } }, receipt: { include: { event: { select: { id: true, slug: true, title: true } } } } },
+      include: { recorder: { select: { name: true, role: true } }, receipt: { include: { event: { select: { id: true, slug: true, title: true } } } }, paymentEvent: { select: { id: true, slug: true, title: true } } },
     });
   }
 
@@ -42,7 +51,7 @@ export class TransactionRepository {
   create(data: Prisma.TransactionUncheckedCreateInput, db: Prisma.TransactionClient = prisma) {
     return db.transaction.create({
       data,
-      include: { recorder: { select: { name: true, role: true } }, receipt: { include: { event: { select: { id: true, slug: true, title: true } } } } },
+      include: { recorder: { select: { name: true, role: true } }, receipt: { include: { event: { select: { id: true, slug: true, title: true } } } }, paymentEvent: { select: { id: true, slug: true, title: true } } },
     });
   }
 
@@ -50,45 +59,47 @@ export class TransactionRepository {
     return prisma.transaction.findUnique({ where: { id } });
   }
 
-  update(id: string, data: Prisma.TransactionUpdateInput, db: Prisma.TransactionClient = prisma) {
+  update(id: string, data: Prisma.TransactionUncheckedUpdateInput, db: Prisma.TransactionClient = prisma) {
     return db.transaction.update({
       where: { id },
       data,
-      include: { recorder: { select: { name: true, role: true } }, receipt: { include: { event: { select: { id: true, slug: true, title: true } } } } },
+      include: { recorder: { select: { name: true, role: true } }, receipt: { include: { event: { select: { id: true, slug: true, title: true } } } }, paymentEvent: { select: { id: true, slug: true, title: true } } },
     });
   }
 
-  /** Money in and out per category, over the whole ledger. */
-  categoryTotals() {
-    return prisma.transaction.groupBy({ by: ['category', 'type'], where: { isDeleted: false }, _sum: { amount: true } });
+  /** Money in and out per payment, over the whole ledger. */
+  paymentTotals(): Promise<PaymentTotalRow[]> {
+    return prisma.$queryRaw<PaymentTotalRow[]>`
+      SELECT CASE WHEN entry."receiptId" IS NULL THEN entry."paymentEventId" ELSE receipt."eventId" END AS "eventId",
+             entry."type"::text AS "type", SUM(entry."amount") AS "amount", COUNT(*)::int AS "entries"
+      FROM "Transaction" AS entry
+      LEFT JOIN "PaymentReceipt" AS receipt ON receipt."id" = entry."receiptId"
+      WHERE entry."isDeleted" = false
+      GROUP BY 1, 2`;
   }
 
-  async paymentCategories(): Promise<string[]> {
-    const rows = await prisma.paymentEvent.findMany({ where: { isDeleted: false }, distinct: ['category'], select: { category: true } });
-    return rows.map((row) => row.category);
+  /** Payments to list, newest first: the active ones, plus deleted ones that still have money recorded. */
+  ledgerPayments(withMoney: string[]) {
+    return prisma.paymentEvent.findMany({
+      where: { OR: [{ isDeleted: false }, { id: { in: withMoney } }] },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, title: true },
+    });
   }
 
-  /** The spelling already in use for this category ("dues" becomes "Dues"), or the name itself if it is new. */
-  async categoryName(name: string): Promise<string> {
-    const category = { equals: name, mode: Prisma.QueryMode.insensitive };
-    const known = (await prisma.paymentEvent.findFirst({ where: { isDeleted: false, category }, select: { category: true } }))
-      ?? (await prisma.transaction.findFirst({ where: { isDeleted: false, category }, select: { category: true } }));
-    return known?.category ?? name;
+  findPayment(id: string) {
+    return prisma.paymentEvent.findUnique({ where: { id }, select: { id: true, title: true } });
   }
 
-  /** What is left in a category, leaving out one entry (the one being edited). */
-  async categoryBalance(name: string, excludeId?: string, db: Prisma.TransactionClient = prisma): Promise<Prisma.Decimal> {
-    const where = {
-      isDeleted: false,
-      category: { equals: name, mode: Prisma.QueryMode.insensitive },
-      ...(excludeId ? { id: { not: excludeId } } : {}),
-    };
+  /** What is left in a payment, leaving out one entry (the one being edited). */
+  async paymentBalance(id: string, excludeId?: string, db: Prisma.TransactionClient = prisma): Promise<Prisma.Decimal> {
+    const where: Prisma.TransactionWhereInput = { isDeleted: false, ...belongsToPayment(id), ...(excludeId ? { id: { not: excludeId } } : {}) };
     const moneyIn = await db.transaction.aggregate({ _sum: { amount: true }, where: { ...where, type: 'credit' } });
     const moneyOut = await db.transaction.aggregate({ _sum: { amount: true }, where: { ...where, type: 'debit' } });
     return (moneyIn._sum.amount ?? new Prisma.Decimal(0)).minus(moneyOut._sum.amount ?? 0);
   }
 
-  /** Runs money-out writes one at a time, so two reps can't both spend the last of a category. */
+  /** Runs money-out writes one at a time, so two reps can't both spend the last of a payment. */
   oneAtATime<T>(work: (db: Prisma.TransactionClient) => Promise<T>): Promise<T> {
     return prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('ledger-money-out'))`;

@@ -1,5 +1,4 @@
 import { Prisma } from '@prisma/client';
-import { normalizeCategory } from '../../transactions/domain/ledgerCategories';
 
 /**
  * Editing a payment while students are paying. Every detail can change; each receipt keeps
@@ -14,7 +13,6 @@ export interface EditablePaymentEvent {
   accountName: string;
   accountNumber: string;
   deadline: Date;
-  category: string;
   hasTickets: boolean;
 }
 
@@ -91,11 +89,6 @@ export function paymentEventChanges(current: EditablePaymentEvent, input: Record
       if (deadline <= now) throw new Error('The deadline must be in the future.');
       updates.deadline = deadline;
     }
-  }
-  if (input.category !== undefined) {
-    const category = normalizeCategory(input.category);
-    if (!category) throw new Error('Choose a category.');
-    if (category !== current.category) updates.category = category;
   }
   if (input.hasTickets !== undefined && !!input.hasTickets !== current.hasTickets) updates.hasTickets = !!input.hasTickets;
 
