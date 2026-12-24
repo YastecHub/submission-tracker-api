@@ -1,18 +1,20 @@
 import { Resend } from 'resend';
 import { birthdayEmailHtml, birthdayEmailSubject } from '../modules/birthdays/domain/birthdayEmail';
 
-type ClassRepRole = 'cr' | 'acr' | 'fin_sec';
+type ClassRepRole = 'cr' | 'acr' | 'fin_sec' | 'media_head';
 
 const ROLE_LABELS: Record<ClassRepRole, string> = {
   cr: 'Class Representative (CR)',
   acr: 'Assistant Class Representative (ACR)',
   fin_sec: 'Financial Secretary (Fin Sec)',
+  media_head: 'Media Head',
 };
 
 const SHORT_ROLE_LABELS: Record<ClassRepRole, string> = {
   cr: 'Class Rep',
   acr: 'Assistant Class Rep',
   fin_sec: 'Financial Secretary',
+  media_head: 'Media Head',
 };
 
 // Every class rep has the same rights, so everyone gets the same guide.

@@ -4,7 +4,7 @@ declare namespace Express {
       id: string;
       email: string;
       name: string;
-      role: 'cr' | 'acr' | 'fin_sec' | 'dev' | 'electoral_committee';
+      role: 'cr' | 'acr' | 'fin_sec' | 'dev' | 'electoral_committee' | 'media_head';
       iat?: number;
       exp?: number;
     };

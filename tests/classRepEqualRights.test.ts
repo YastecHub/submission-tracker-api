@@ -3,11 +3,11 @@ import test from 'node:test';
 import { SubmissionService } from '../src/modules/submissions/application/submissionService';
 import { PaymentReceiptService } from '../src/modules/paymentReceipts/application/paymentReceiptService';
 
-type Role = 'cr' | 'acr' | 'fin_sec' | 'dev';
+type Role = 'cr' | 'acr' | 'fin_sec' | 'dev' | 'media_head';
 const rep = (role: Role) => ({ id: `${role}-id`, email: `${role}@example.test`, name: role.toUpperCase(), role });
-const ROLES: Role[] = ['cr', 'acr', 'fin_sec', 'dev'];
+const ROLES: Role[] = ['cr', 'acr', 'fin_sec', 'dev', 'media_head'];
 
-test('CR, ACR, Fin Sec and Dev can confirm submissions on events someone else created', async () => {
+test('CR, ACR, Fin Sec, Dev and Media Head can confirm submissions on events someone else created', async () => {
   for (const role of ROLES) {
     const confirmed: string[] = [];
     const service = new SubmissionService({
@@ -21,7 +21,7 @@ test('CR, ACR, Fin Sec and Dev can confirm submissions on events someone else cr
   }
 });
 
-test('CR, ACR, Fin Sec and Dev can review receipts on payment events someone else created', async () => {
+test('CR, ACR, Fin Sec, Dev and Media Head can review receipts on payment events someone else created', async () => {
   for (const role of ROLES) {
     const calls: string[] = [];
     const receipt = { id: 'r-1', ticketQrCode: 'qr', event: { createdBy: 'another-rep', hasTickets: false } };

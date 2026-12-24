@@ -47,7 +47,7 @@ export function isCandidateProfileEditable(status: ElectionStatus): boolean {
   return status !== 'published';
 }
 
-export type StaffRole = 'cr' | 'acr' | 'fin_sec' | 'dev' | 'electoral_committee';
+export type StaffRole = 'cr' | 'acr' | 'fin_sec' | 'dev' | 'electoral_committee' | 'media_head';
 export type ElectionAction =
   | 'view'
   | 'setup'
