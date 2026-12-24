@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import {
   addCategory, approveFinalists, changeTimes, dismissSuggestion, editCategory, getAwards, getAwardsAdmin, getClassmates, getPeople, hideNominee,
-  markPerson, nominate, openNominations, optOut, revealAll, revealOne, setFinalists, suggestCategory, voteForFinalist,
+  markPerson, nominate, openNominations, optOut, revealAll, revealOne, setFinalists, setMyGender, suggestCategory, voteForFinalist,
 } from '../controllers/awardController';
 import { authMiddleware } from '../middleware/authMiddleware';
 import { requireRole } from '../middleware/requireRole';
@@ -48,6 +48,7 @@ awardRoutes.use('/admin', admin);
 awardRoutes.use(studentAuthMiddleware);
 awardRoutes.get('/', getAwards);
 awardRoutes.get('/classmates', getClassmates);
+awardRoutes.put('/me/gender', setMyGender);
 awardRoutes.post('/suggestions', suggestCategory);
 awardRoutes.put('/categories/:id/nomination', nominate);
 awardRoutes.put('/categories/:id/opt-out', optOut);

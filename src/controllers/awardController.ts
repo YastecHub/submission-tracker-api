@@ -6,6 +6,7 @@ export const getAwards = ok((req) => awardService.forStudent(req.student!));
 export const getClassmates = ok(() => awardService.classmates());
 export const nominate = ok((req) => awardService.nominate(req.student!, routeParam(req.params.id), req.body?.nomineeId));
 export const optOut = ok((req) => awardService.optOut(req.student!, routeParam(req.params.id), req.body?.optedOut === true));
+export const setMyGender = ok((req) => awardService.setMyGender(req.student!, req.body?.gender));
 export const voteForFinalist = ok((req) => awardService.vote(req.student!, routeParam(req.params.id), req.body?.finalistId));
 export const suggestCategory = created((req) => awardService.suggest(req.student!, req.body?.text));
 

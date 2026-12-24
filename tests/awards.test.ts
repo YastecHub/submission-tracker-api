@@ -252,3 +252,20 @@ test('a student listed twice shows once, with the nominations added together', a
   await service.optOut(student(2), 'c1', false);
   assert.equal((await service.forStaff()).categories[0].nominees[0].count, 3);
 });
+
+test('students mark themselves male or female once, and are asked only until then', async () => {
+  const { db, service } = setup();
+  await assert.rejects(service.setMyGender(student(1), 'male'), /not opened yet/);
+  db.categories[0].forGender = 'female';
+  await service.openNominations();
+  assert.equal((await service.forStudent(student(1))).myGender, null);
+  await service.nominate(student(2), 'c1', 'p1');
+  await assert.rejects(service.setMyGender(student(1), 'x'), /Choose male or female/);
+  await service.setMyGender(student(1), 'male');
+  const mine = await service.forStudent(student(1));
+  assert.equal(mine.myGender, 'male');
+  assert.equal(mine.categories[0].forMe, false);
+  assert.equal((await service.forStudent(student(2))).categories[0].pickAgain, true);
+  await service.setMyGender(student(1), 'male');
+  await assert.rejects(service.setMyGender(student(1), 'female'), /Ask a class rep/);
+});

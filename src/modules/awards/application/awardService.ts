@@ -163,7 +163,7 @@ export class AwardService {
   async forStudent(student: Student) {
     const settings = await this.settings();
     const stage = awardStage(settings, this.clock());
-    if (stage === 'setup') return { stage, ...this.times(settings), meId: null, categories: [] };
+    if (stage === 'setup') return { stage, ...this.times(settings), meId: null, myGender: undefined, categories: [] };
     const key = voterKey(student.id);
     const meId = await this.meId(student);
     const { idFor } = await this.directory();
@@ -183,6 +183,8 @@ export class AwardService {
       stage,
       ...this.times(settings),
       meId,
+      /** Null: not marked yet, so the page asks once. */
+      myGender: (await this.people()).find((person) => person.id === meId)?.gender,
       categories: categories.filter((category) => !category.isHidden).map((category) => {
         const picked = nominated.get(category.id) ?? null;
         const nomineeId = picked && fits(picked, category) ? picked : null;
@@ -236,6 +238,18 @@ export class AwardService {
       cacheDeletePrefix('awards:finalists');
     }
     return { optedOut };
+  }
+
+  /** A student says whether they are male or female, once. A class rep can correct it. */
+  async setMyGender(student: Student, gender: unknown) {
+    await this.requireStage('nominations', 'shortlist');
+    if (gender !== 'male' && gender !== 'female') throw badRequest('Choose male or female.');
+    const meId = await this.meId(student);
+    const me = (await this.people()).find((person) => person.id === meId);
+    if (!me) throw notFound('You are not on the class list.');
+    if (me.gender && me.gender !== gender) throw new AppError(409, 'This is already set. Ask a class rep to change it.');
+    if (!me.gender) await this.markPerson(me.id, { gender });
+    return { gender };
   }
 
   async vote(student: Student, categoryId: string, finalistInput: unknown) {
