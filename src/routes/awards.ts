@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import {
-  addCategory, approveFinalists, changeTimes, dismissSuggestion, editCategory, getAwards, getAwardsAdmin, getClassmates, hideNominee,
-  nominate, openNominations, optOut, revealAll, revealOne, setFinalists, suggestCategory, voteForFinalist,
+  addCategory, approveFinalists, changeTimes, dismissSuggestion, editCategory, getAwards, getAwardsAdmin, getClassmates, getPeople, hideNominee,
+  markPerson, nominate, openNominations, optOut, revealAll, revealOne, setFinalists, suggestCategory, voteForFinalist,
 } from '../controllers/awardController';
 import { authMiddleware } from '../middleware/authMiddleware';
 import { requireRole } from '../middleware/requireRole';
@@ -35,6 +35,8 @@ admin.post('/open', openNominations);
 admin.patch('/times', changeTimes);
 admin.post('/approve', approveFinalists);
 admin.post('/reveal', revealAll);
+admin.get('/people', getPeople);
+admin.put('/people/:id', markPerson);
 admin.post('/categories', addCategory);
 admin.patch('/categories/:id', editCategory);
 admin.put('/categories/:id/finalists', setFinalists);

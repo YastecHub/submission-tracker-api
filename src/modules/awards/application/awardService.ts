@@ -5,8 +5,9 @@ import { emitToSignedIn } from '../../../realtime/hub';
 import logger from '../../../lib/logger';
 import { pushNotificationService, type PushNotificationService } from '../../notifications/pushNotificationService';
 import {
-  awardStage, friendlyName, MAX_FINALISTS, MAX_SUGGESTIONS_EACH, rankNominees, suggestFinalists, winnersOf, type AwardStage,
+  audienceFromTitle, awardStage, duplicateEntries, fitsAudience, friendlyName, MAX_FINALISTS, MAX_SUGGESTIONS_EACH, rankNominees, suggestFinalists, winnersOf, type AwardStage,
 } from '../domain/awardRules';
+import { loadClassList } from '../../elections/infrastructure/classList';
 import { awardRepository, type AwardRepository } from '../infrastructure/awardRepository';
 
 type Student = { id: string; matricNumber: string };
@@ -41,6 +42,7 @@ export class AwardService {
     private readonly repo: AwardRepository = awardRepository,
     private readonly push: Pick<PushNotificationService, 'broadcastToStudents'> = pushNotificationService,
     private readonly clock: () => Date = () => new Date(),
+    private readonly classList: () => string[] = () => loadClassList().map((row) => row.matricNumber),
   ) {}
 
   private async cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
@@ -74,7 +76,55 @@ export class AwardService {
 
   private categories() { return this.cached('categories', 5_000, () => this.repo.categories()); }
   private finalists() { return this.cached('finalists', 5_000, () => this.repo.finalists()); }
-  private people() { return this.cached('people', 60_000, () => this.repo.people()); }
+
+  /** Everyone once, with older entries for the same student pointing at their current one. */
+  private directory() {
+    return this.cached('people', 60_000, async () => {
+      const everyone = await this.repo.people();
+      const classList = new Set(this.classList());
+      const same = duplicateEntries(everyone, classList);
+      return {
+        people: everyone.filter((person) => !same.has(person.id)).map((person) => ({ ...person, inClassList: classList.has(person.matricNumber) })),
+        idFor: (id: string) => same.get(id) ?? id,
+        entriesOf: (id: string) => [id, ...[...same].filter(([, current]) => current === id).map(([old]) => old)],
+      };
+    });
+  }
+
+  private async people() {
+    return (await this.directory()).people;
+  }
+
+  private async meId(student: Student): Promise<string | null> {
+    const id = await this.repo.personId(student.matricNumber);
+    return id && (await this.directory()).idFor(id);
+  }
+
+  /** Who is left out or hidden, one row per student and category. */
+  private async exclusions() {
+    const { idFor } = await this.directory();
+    const merged = new Map<string, { categoryId: string; nomineeId: string; optedOut: boolean; hidden: boolean }>();
+    for (const row of await this.repo.exclusions()) {
+      const nomineeId = idFor(row.nomineeId);
+      const key = `${row.categoryId}:${nomineeId}`;
+      const known = merged.get(key);
+      merged.set(key, { categoryId: row.categoryId, nomineeId, optedOut: row.optedOut || !!known?.optedOut, hidden: row.hidden || !!known?.hidden });
+    }
+    return merged;
+  }
+
+  private async exclude(categoryId: string, nomineeId: string, change: { optedOut?: boolean; hidden?: boolean }) {
+    for (const id of (await this.directory()).entriesOf(nomineeId)) await this.repo.setExclusion(categoryId, id, change);
+  }
+
+  /** Whether a student can be nominated in a category (male, female and DE awards). */
+  private async fits(): Promise<(nomineeId: string, category: { forGender: string | null; directEntryOnly: boolean }) => boolean> {
+    const people = new Map((await this.people()).map((person) => [person.id, person]));
+    return (nomineeId, category) => {
+      const person = people.get(nomineeId);
+      return !!person && fitsAudience(person, category);
+    };
+  }
 
   private async names(): Promise<Map<string, string>> {
     return new Map((await this.people()).map((person) => [person.id, friendlyName(person.fullName)]));
@@ -115,31 +165,38 @@ export class AwardService {
     const stage = awardStage(settings, this.clock());
     if (stage === 'setup') return { stage, ...this.times(settings), meId: null, categories: [] };
     const key = voterKey(student.id);
-    const meId = await this.repo.personId(student.matricNumber);
-    const [categories, nominations, optOuts, finalists, votes, names, winners] = await Promise.all([
+    const meId = await this.meId(student);
+    const { idFor } = await this.directory();
+    const [categories, nominations, exclusions, finalists, votes, names, fits, winners] = await Promise.all([
       this.categories(),
       this.repo.myNominations(key),
-      meId ? this.repo.myExclusions(meId) : Promise.resolve([]),
+      this.exclusions(),
       stage === 'voting' || stage === 'results' ? this.finalists() : Promise.resolve([]),
       stage === 'voting' || stage === 'results' ? this.repo.myVotes(key) : Promise.resolve([]),
       this.names(),
+      this.fits(),
       stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
     ]);
-    const nominated = new Map(nominations.map((row) => [row.categoryId, row.nomineeId]));
+    const nominated = new Map(nominations.map((row) => [row.categoryId, idFor(row.nomineeId)]));
     const voted = new Map(votes.map((row) => [row.categoryId, row.finalistId]));
-    const out = new Set(optOuts.map((row) => row.categoryId));
     return {
       stage,
       ...this.times(settings),
       meId,
       categories: categories.filter((category) => !category.isHidden).map((category) => {
-        const nomineeId = nominated.get(category.id) ?? null;
+        const picked = nominated.get(category.id) ?? null;
+        const nomineeId = picked && fits(picked, category) ? picked : null;
         return {
           id: category.id,
           section: category.section,
           title: category.title,
           nominee: nomineeId ? { id: nomineeId, name: names.get(nomineeId) ?? 'Unknown' } : null,
-          optedOut: out.has(category.id),
+          /** Their earlier pick is not for this award (e.g. since marked male or female). */
+          pickAgain: !!picked && !nomineeId,
+          forGender: category.forGender,
+          directEntryOnly: category.directEntryOnly,
+          forMe: !!meId && fits(meId, category),
+          optedOut: !!exclusions.get(`${category.id}:${meId}`)?.optedOut,
           finalists: finalists.filter((finalist) => finalist.categoryId === category.id)
             .map((finalist) => ({ id: finalist.id, name: names.get(finalist.nomineeId) ?? 'Unknown' }))
             .sort((a, b) => a.name.localeCompare(b.name)),
@@ -152,17 +209,18 @@ export class AwardService {
 
   /** Names to pick from. No matric numbers. */
   async classmates() {
-    return (await this.people()).map((person) => ({ id: person.id, name: friendlyName(person.fullName) })).sort((a, b) => a.name.localeCompare(b.name));
+    return (await this.people()).map((person) => ({ id: person.id, name: friendlyName(person.fullName), gender: person.gender, isDirectEntry: person.isDirectEntry })).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async nominate(student: Student, categoryId: string, nomineeInput: unknown) {
     await this.requireStage('nominations');
-    await this.openCategory(categoryId);
+    const category = await this.openCategory(categoryId);
     const nomineeId = typeof nomineeInput === 'string' && nomineeInput ? nomineeInput : null;
     if (nomineeId && !(await this.people()).some((person) => person.id === nomineeId)) throw badRequest('Choose a name from the class list.');
+    if (nomineeId && !(await this.fits())(nomineeId, category)) throw badRequest('That person is not in the group this award is for. Choose someone else.');
     await this.repo.nominate(categoryId, voterKey(student.id), nomineeId);
     // Putting yourself forward undoes an earlier "leave me out".
-    if (nomineeId && nomineeId === await this.repo.personId(student.matricNumber)) await this.repo.setExclusion(categoryId, nomineeId, { optedOut: false });
+    if (nomineeId && nomineeId === await this.meId(student)) await this.exclude(categoryId, nomineeId, { optedOut: false });
     return { saved: true };
   }
 
@@ -170,9 +228,9 @@ export class AwardService {
   async optOut(student: Student, categoryId: string, optedOut: boolean) {
     await this.requireStage('nominations', 'shortlist');
     await this.openCategory(categoryId);
-    const meId = await this.repo.personId(student.matricNumber);
+    const meId = await this.meId(student);
     if (!meId) throw notFound('You are not on the class list.');
-    await this.repo.setExclusion(categoryId, meId, { optedOut });
+    await this.exclude(categoryId, meId, { optedOut });
     if (optedOut) {
       await this.repo.removeFinalist(categoryId, meId);
       cacheDeletePrefix('awards:finalists');
@@ -204,10 +262,19 @@ export class AwardService {
 
   /** Counts only: neither this nor any other answer says who nominated or voted for whom. */
   private async shortlist() {
-    const [counts, exclusions, names] = await Promise.all([this.repo.nominationCounts(), this.repo.exclusions(), this.names()]);
-    const state = new Map(exclusions.map((row) => [`${row.categoryId}:${row.nomineeId}`, row]));
+    const { idFor } = await this.directory();
+    const [rows, state, names, categories, fits] = await Promise.all([this.repo.nominationCounts(), this.exclusions(), this.names(), this.categories(), this.fits()]);
+    const audience = new Map(categories.map((category) => [category.id, category]));
+    // Nominations for an older entry of the same student are added to theirs.
+    const totals = new Map<string, { categoryId: string; nomineeId: string; count: number }>();
+    for (const row of rows) {
+      const nomineeId = idFor(row.nomineeId);
+      const key = `${row.categoryId}:${nomineeId}`;
+      totals.set(key, { categoryId: row.categoryId, nomineeId, count: (totals.get(key)?.count ?? 0) + row.count });
+    }
+    const counts = [...totals.values()];
     return (categoryId: string) => rankNominees(counts
-      .filter((row) => row.categoryId === categoryId && !state.get(`${categoryId}:${row.nomineeId}`)?.optedOut)
+      .filter((row) => row.categoryId === categoryId && fits(row.nomineeId, audience.get(categoryId)!) && !state.get(`${categoryId}:${row.nomineeId}`)?.optedOut)
       .map((row) => ({ nomineeId: row.nomineeId, name: names.get(row.nomineeId) ?? 'Unknown', count: row.count, hidden: !!state.get(`${categoryId}:${row.nomineeId}`)?.hidden })));
   }
 
@@ -233,6 +300,8 @@ export class AwardService {
           section: category.section,
           title: category.title,
           isHidden: category.isHidden,
+          forGender: category.forGender,
+          directEntryOnly: category.directEntryOnly,
           nominees,
           finalistIds: category.finalistsChosen ? chosen : suggestFinalists(nominees.filter((nominee) => !nominee.hidden)),
           winners: winners.get(category.id) ?? null,
@@ -285,7 +354,7 @@ export class AwardService {
     if (categories.some((category) => category.title.toLowerCase() === title.toLowerCase())) throw badRequest('That category already exists.');
     // Placed at the end of its section.
     const inSection = categories.filter((category) => category.section === section);
-    await this.repo.createCategory({ section, title, sortOrder: (inSection.length ? inSection : categories).reduce((max, category) => Math.max(max, category.sortOrder), 0) + (inSection.length ? 0 : 1) });
+    await this.repo.createCategory({ section, title, ...audienceFromTitle(title), sortOrder: (inSection.length ? inSection : categories).reduce((max, category) => Math.max(max, category.sortOrder), 0) + (inSection.length ? 0 : 1) });
     if (typeof input.suggestionId === 'string') await this.repo.removeSuggestion(input.suggestionId);
     this.changed();
     return this.forStaff();
@@ -297,9 +366,43 @@ export class AwardService {
     await this.repo.updateCategory(id, {
       ...(input.title !== undefined ? { title: text(input.title, 'Title', 120) } : {}),
       ...(typeof input.isHidden === 'boolean' ? { isHidden: input.isHidden } : {}),
+      ...(input.forGender === null || input.forGender === 'male' || input.forGender === 'female' ? { forGender: input.forGender } : {}),
+      ...(typeof input.directEntryOnly === 'boolean' ? { directEntryOnly: input.directEntryOnly } : {}),
     });
+    cacheDeletePrefix('awards:');
+    await this.dropMisplacedFinalists();
     this.changed();
     return this.forStaff();
+  }
+
+  /** Class list with who is male, female or DE, for reps to mark. */
+  async peopleForStaff() {
+    return (await this.people()).map((person) => ({
+      id: person.id, name: friendlyName(person.fullName), matricNumber: person.matricNumber, gender: person.gender, isDirectEntry: person.isDirectEntry, inClassList: person.inClassList,
+    }));
+  }
+
+  /** Marks a student. Open pages are not told each time: reps mark the whole class in one go. */
+  async markPerson(id: string, input: Record<string, unknown>) {
+    if (!(await this.people()).some((person) => person.id === id)) throw notFound('That student is not on the class list.');
+    const data: { gender?: string | null; isDirectEntry?: boolean } = {};
+    if (input.gender === null || input.gender === 'male' || input.gender === 'female') data.gender = input.gender;
+    if (typeof input.isDirectEntry === 'boolean') data.isDirectEntry = input.isDirectEntry;
+    if (!Object.keys(data).length) throw badRequest('Choose male, female or DE.');
+    await this.repo.updatePerson(id, data);
+    cacheDeletePrefix('awards:');
+    await this.dropMisplacedFinalists();
+    return { id, ...data };
+  }
+
+  /** Before voting, finalists who turn out not to be in an award's group come off its list. */
+  private async dropMisplacedFinalists(): Promise<void> {
+    if ((await this.stage()) !== 'shortlist') return;
+    const [categories, finalists, fits] = await Promise.all([this.categories(), this.finalists(), this.fits()]);
+    const audience = new Map(categories.map((category) => [category.id, category]));
+    const misplaced = finalists.filter((finalist) => !fits(finalist.nomineeId, audience.get(finalist.categoryId)!));
+    for (const finalist of misplaced) await this.repo.removeFinalist(finalist.categoryId, finalist.nomineeId);
+    if (misplaced.length) cacheDeletePrefix('awards:finalists');
   }
 
   async dismissSuggestion(id: string) {
@@ -312,7 +415,7 @@ export class AwardService {
     const category = await this.category(categoryId);
     if (category.revealedAt) throw new AppError(409, 'This award has already been revealed.');
     if (!(await this.people()).some((person) => person.id === nomineeId)) throw notFound('That student is not on the class list.');
-    await this.repo.setExclusion(categoryId, nomineeId, { hidden });
+    await this.exclude(categoryId, nomineeId, { hidden });
     if (hidden) await this.repo.removeFinalist(categoryId, nomineeId);
     this.changed();
     return this.forStaff();

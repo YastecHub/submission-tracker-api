@@ -22,6 +22,27 @@ export function awardStage(timing: AwardTiming, now: Date = new Date()): AwardSt
   return now < timing.votingClosesAt ? 'voting' : 'results';
 }
 
+export type Gender = 'male' | 'female';
+
+export interface Audience {
+  forGender: string | null;
+  directEntryOnly: boolean;
+}
+
+/** Someone not marked male or female yet fits both, so nobody is missing from the lists. */
+export function fitsAudience(person: { gender: string | null; isDirectEntry: boolean }, audience: Audience): boolean {
+  if (audience.directEntryOnly && !person.isDirectEntry) return false;
+  return !audience.forGender || !person.gender || person.gender === audience.forGender;
+}
+
+/** Who a new award is for, going by its title. */
+export function audienceFromTitle(title: string): { forGender: Gender | null; directEntryOnly: boolean } {
+  return {
+    forGender: /\bfemale\b/i.test(title) ? 'female' : /\bmale\b/i.test(title) ? 'male' : null,
+    directEntryOnly: /\bDE student\b/i.test(title),
+  };
+}
+
 export interface NomineeCount {
   nomineeId: string;
   name: string;
@@ -44,6 +65,26 @@ export function winnersOf(finalists: Array<{ id: string; votes: number }>): stri
   if (finalists.length === 1) return [finalists[0].id];
   const top = Math.max(0, ...finalists.map((finalist) => finalist.votes));
   return top === 0 ? [] : finalists.filter((finalist) => finalist.votes === top).map((finalist) => finalist.id);
+}
+
+const nameWords = (name: string) => new Set(name.toLowerCase().split(/[^\p{L}\p{N}'-]+/u).filter(Boolean));
+
+/**
+ * The student list keeps old entries, so one person can be on it twice ("Amisu Ayomide" and
+ * "AMISU, Ayomide Malik"). An entry that is not in the class list file stands for the one
+ * student in the file whose name has all of its words (two at least). Anyone else is left as is.
+ */
+export function duplicateEntries(people: Array<{ id: string; fullName: string; matricNumber: string }>, classList: Set<string>): Map<string, string> {
+  const listed = people.filter((person) => classList.has(person.matricNumber)).map((person) => ({ id: person.id, words: nameWords(person.fullName) }));
+  const same = new Map<string, string>();
+  for (const person of people) {
+    if (classList.has(person.matricNumber)) continue;
+    const words = [...nameWords(person.fullName)];
+    if (words.length < 2) continue;
+    const matches = listed.filter((other) => words.every((word) => other.words.has(word)));
+    if (matches.length === 1) same.set(person.id, matches[0].id);
+  }
+  return same;
 }
 
 /** "AGU, Obinna Michael" becomes "Obinna Michael Agu". */

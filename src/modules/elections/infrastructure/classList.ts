@@ -29,6 +29,9 @@ export function loadClassList(file = defaultClassListFile()): VoterRow[] {
 /** JAMB registration number (e.g. 202661027065IIU), used until a student gets a matric number. */
 const JAMB_PATTERN = /^20\d{10}[A-Z]{2,3}$/;
 
+/** DE students of the 2026 intake: 2611... matric numbers, or a JAMB number until they get one. */
+const isDirectEntryNumber = (matricNumber: string) => matricNumber.startsWith('2611') || JAMB_PATTERN.test(matricNumber);
+
 const nameKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 /** Awards point at the class-list entry, so they follow when two entries for one student are joined. */
@@ -50,8 +53,12 @@ async function moveToNumber(tx: Prisma.TransactionClient, from: string, to: stri
 
   const target = await tx.studentRoster.findUnique({ where: { matricNumber: to }, select: { id: true } });
   if (target) {
-    const old = await tx.studentRoster.findUnique({ where: { matricNumber: from }, select: { id: true } });
-    if (old) await moveAwards(tx, old.id, target.id);
+    const old = await tx.studentRoster.findUnique({ where: { matricNumber: from }, select: { id: true, gender: true, isDirectEntry: true } });
+    if (old) {
+      await moveAwards(tx, old.id, target.id);
+      if (old.gender) await tx.studentRoster.updateMany({ where: { id: target.id, gender: null }, data: { gender: old.gender } });
+      if (old.isDirectEntry) await tx.studentRoster.updateMany({ where: { id: target.id }, data: { isDirectEntry: true } });
+    }
     await tx.studentRoster.deleteMany({ where: { matricNumber: from } });
   } else {
     await tx.studentRoster.updateMany({ where: { matricNumber: from }, data: { matricNumber: to } });
@@ -140,7 +147,7 @@ export async function syncClassList(db: PrismaClient, file = defaultClassListFil
     for (const row of rosterChanges) {
       await tx.studentRoster.upsert({
         where: { matricNumber: row.matricNumber },
-        create: { matricNumber: row.matricNumber, fullName: row.fullName, email: row.email },
+        create: { matricNumber: row.matricNumber, fullName: row.fullName, email: row.email, isDirectEntry: isDirectEntryNumber(row.matricNumber) },
         update: { fullName: row.fullName, ...(row.email ? { email: row.email } : {}) },
       });
     }

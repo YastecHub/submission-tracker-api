@@ -26,11 +26,11 @@ export class AwardRepository {
     return prisma.awardCategory.findMany({ orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] });
   }
 
-  createCategory(data: { section: string; title: string; sortOrder: number }) {
+  createCategory(data: { section: string; title: string; sortOrder: number; forGender: string | null; directEntryOnly: boolean }) {
     return prisma.awardCategory.create({ data });
   }
 
-  updateCategory(id: string, data: { section?: string; title?: string; isHidden?: boolean }) {
+  updateCategory(id: string, data: { title?: string; isHidden?: boolean; forGender?: string | null; directEntryOnly?: boolean }) {
     return prisma.awardCategory.update({ where: { id }, data });
   }
 
@@ -40,7 +40,11 @@ export class AwardRepository {
 
   /** Everyone on the class list. */
   people() {
-    return prisma.studentRoster.findMany({ select: { id: true, fullName: true, matricNumber: true }, orderBy: { fullName: 'asc' } });
+    return prisma.studentRoster.findMany({ select: { id: true, fullName: true, matricNumber: true, gender: true, isDirectEntry: true }, orderBy: { fullName: 'asc' } });
+  }
+
+  updatePerson(id: string, data: { gender?: string | null; isDirectEntry?: boolean }) {
+    return prisma.studentRoster.update({ where: { id }, data, select: { id: true } });
   }
 
   async personId(matricNumber: string): Promise<string | null> {
@@ -67,10 +71,6 @@ export class AwardRepository {
 
   exclusions() {
     return prisma.awardExclusion.findMany();
-  }
-
-  myExclusions(nomineeId: string) {
-    return prisma.awardExclusion.findMany({ where: { nomineeId, optedOut: true }, select: { categoryId: true } });
   }
 
   async setExclusion(categoryId: string, nomineeId: string, data: { optedOut?: boolean; hidden?: boolean }): Promise<void> {

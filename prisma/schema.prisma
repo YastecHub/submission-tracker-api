@@ -100,6 +100,9 @@ model StudentRoster {
   email        String?  @unique
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  /// "male" or "female", marked by a class rep; empty until then.
+  gender           String?
+  isDirectEntry    Boolean  @default(false)
   awardNominations AwardNomination[]
   awardExclusions  AwardExclusion[]
   awardFinals      AwardFinalist[]
@@ -779,6 +782,9 @@ model AwardCategory {
   title           String
   sortOrder       Int               @default(0)
   isHidden        Boolean           @default(false)
+  /// Who it is for: "male", "female" or anyone, and whether only Direct Entry students.
+  forGender       String?
+  directEntryOnly Boolean           @default(false)
   /// A class rep picked the finalists, instead of the most nominated.
   finalistsChosen Boolean           @default(false)
   revealedAt      DateTime?
