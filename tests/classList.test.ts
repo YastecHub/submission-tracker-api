@@ -85,6 +85,7 @@ function tableDb(tables: Record<string, any[]>) {
     submission: [['matricNumber', 'eventId']], paymentReceipt: [['matricNumber', 'eventId']],
     electionVoterRoll: [['electionId', 'matricNumber']], electionVoteRecord: [['electionId', 'matricNumber']],
     electionCandidate: [], election: [],
+    awardNomination: [['categoryId', 'voterKey']], awardFinalist: [['categoryId', 'nomineeId']], awardExclusion: [['categoryId', 'nomineeId']],
   };
   const matches = (where: any) => (row: any) => Object.entries(where ?? {}).every(([key, rule]: [string, any]) => {
     if (rule === null || typeof rule !== 'object') return row[key] === rule;
@@ -157,7 +158,9 @@ test('class list sync: a number already on the student list and voter list is me
     election: [{ id: 'open', status: 'open', closesAt: new Date(Date.now() + 3_600_000) }],
     electionVoterRoll: [{ electionId: 'open', matricNumber: OLD_ID, fullName: 'Mariam' }, { electionId: 'open', matricNumber: '202661639145BGU', fullName: 'SHIRO, Mariam Oluwatobi' }],
   };
+  tables.awardNomination = [{ categoryId: 'c1', voterKey: 'k1', nomineeId: 'r1' }];
   await syncClassList(tableDb(tables), file(NUMBERED));
+  assert.equal(tables.awardNomination[0].nomineeId, 'r2', 'award nominations follow the student');
   assert.deepEqual(tables.studentRoster.map((row) => [row.matricNumber, row.email]), [['202661639145BGU', 'mariam@x.test']]);
   assert.equal(tables.electionVoterRoll.length, 1);
 });

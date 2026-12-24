@@ -1,0 +1,184 @@
+import test, { beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { AwardService, voterKey } from '../src/modules/awards/application/awardService';
+import { awardStage, friendlyName, suggestFinalists, winnersOf } from '../src/modules/awards/domain/awardRules';
+import { cacheDeletePrefix } from '../src/utils/cache';
+
+const at = (iso: string) => new Date(iso);
+const NOMINATING = at('2026-12-24T18:00:00Z');
+const SHORTLISTING = at('2026-12-25T12:00:00Z');
+const VOTING = at('2026-12-26T09:00:00Z');
+const RESULTS = at('2026-12-26T23:30:00Z');
+
+/** Awards data in memory. People p1..p6 have matric numbers m1..m6. */
+function setup() {
+  const db = {
+    settings: { id: 'current', nominationsOpenedAt: null as Date | null, nominationsCloseAt: at('2026-12-25T11:00:00Z'), votingOpensAt: at('2026-12-25T23:00:00Z'), votingClosesAt: at('2026-12-26T23:00:00Z'), finalistsApprovedAt: null as Date | null, votingNotifiedAt: null as Date | null },
+    categories: ['c1', 'c2'].map((id, sortOrder) => ({ id, section: 'Fun', title: id, sortOrder, isHidden: false, finalistsChosen: false, revealedAt: null as Date | null, createdAt: new Date() })),
+    nominations: [] as any[], exclusions: [] as any[], finalists: [] as any[], votes: [] as any[], suggestions: [] as any[],
+  };
+  const put = (rows: any[], match: (row: any) => boolean, value: any) => { const found = rows.find(match); if (found) Object.assign(found, value); else rows.push({ ...value }); };
+  const drop = (rows: any[], match: (row: any) => boolean) => { for (const row of rows.filter(match)) rows.splice(rows.indexOf(row), 1); };
+  const removeFinalist = async (categoryId: string, nomineeId: string) => {
+    const gone = db.finalists.filter((row) => row.categoryId === categoryId && row.nomineeId === nomineeId).map((row) => row.id);
+    drop(db.finalists, (row) => gone.includes(row.id)); drop(db.votes, (row) => gone.includes(row.finalistId));
+  };
+  const addFinalist = (categoryId: string, nomineeId: string) => { if (!db.finalists.some((row) => row.categoryId === categoryId && row.nomineeId === nomineeId)) db.finalists.push({ id: `f-${categoryId}-${nomineeId}`, categoryId, nomineeId }); };
+  const repo: any = {
+    settings: async () => ({ ...db.settings }), updateSettings: async (data: any) => Object.assign(db.settings, data),
+    claimOpening: async (now: Date) => { if (db.settings.nominationsOpenedAt) return false; db.settings.nominationsOpenedAt = now; return true; },
+    claimVotingNotice: async (now: Date) => { if (db.settings.votingNotifiedAt) return false; db.settings.votingNotifiedAt = now; return true; },
+    categories: async () => db.categories.map((row) => ({ ...row })),
+    createCategory: async (data: any) => db.categories.push({ id: `c${db.categories.length + 1}`, isHidden: false, finalistsChosen: false, revealedAt: null, createdAt: new Date(), ...data }),
+    updateCategory: async (id: string, data: any) => Object.assign(db.categories.find((row) => row.id === id)!, data),
+    reveal: async (ids: string[], now: Date) => db.categories.filter((row) => ids.includes(row.id)).forEach((row) => { row.revealedAt ??= now; }),
+    people: async () => [1, 2, 3, 4, 5, 6].map((n) => ({ id: `p${n}`, fullName: `SURNAME${n}, First${n}`, matricNumber: `m${n}` })),
+    personId: async (matric: string) => matric.replace('m', 'p'),
+    myNominations: async (key: string) => db.nominations.filter((row) => row.voterKey === key),
+    nominate: async (categoryId: string, key: string, nomineeId: string | null) => { const match = (row: any) => row.categoryId === categoryId && row.voterKey === key; if (nomineeId) put(db.nominations, match, { categoryId, voterKey: key, nomineeId }); else drop(db.nominations, match); },
+    nominationCounts: async () => { const counts = new Map<string, any>(); for (const row of db.nominations) { const id = `${row.categoryId}:${row.nomineeId}`; counts.set(id, { categoryId: row.categoryId, nomineeId: row.nomineeId, count: (counts.get(id)?.count ?? 0) + 1 }); } return [...counts.values()]; },
+    nominatorCount: async () => new Set(db.nominations.map((row) => row.voterKey)).size,
+    exclusions: async () => db.exclusions, myExclusions: async (id: string) => db.exclusions.filter((row) => row.nomineeId === id && row.optedOut),
+    setExclusion: async (categoryId: string, nomineeId: string, data: any) => put(db.exclusions, (row) => row.categoryId === categoryId && row.nomineeId === nomineeId, { categoryId, nomineeId, ...data }),
+    finalists: async () => [...db.finalists], removeFinalist,
+    chooseFinalists: async (categoryId: string, ids: string[]) => { drop(db.finalists, (row) => row.categoryId === categoryId && !ids.includes(row.nomineeId)); ids.forEach((id) => addFinalist(categoryId, id)); db.categories.find((row) => row.id === categoryId)!.finalistsChosen = true; },
+    approve: async (rows: any[], now: Date) => { rows.forEach((row) => addFinalist(row.categoryId, row.nomineeId)); db.categories.forEach((row) => { row.finalistsChosen = true; }); db.settings.finalistsApprovedAt = now; },
+    myVotes: async (key: string) => db.votes.filter((row) => row.voterKey === key),
+    vote: async (categoryId: string, key: string, finalistId: string | null) => { const match = (row: any) => row.categoryId === categoryId && row.voterKey === key; if (finalistId) put(db.votes, match, { categoryId, voterKey: key, finalistId }); else drop(db.votes, match); },
+    voteCounts: async () => { const counts = new Map<string, number>(); db.votes.forEach((row) => counts.set(row.finalistId, (counts.get(row.finalistId) ?? 0) + 1)); return counts; },
+    voterCount: async () => new Set(db.votes.map((row) => row.voterKey)).size,
+    suggestions: async () => db.suggestions.map(({ id, text }) => ({ id, text })), suggestionCount: async (key: string) => db.suggestions.filter((row) => row.voterKey === key).length,
+    addSuggestion: async (key: string, text: string) => db.suggestions.push({ id: `s${db.suggestions.length}`, voterKey: key, text }), removeSuggestion: async (id: string) => drop(db.suggestions, (row) => row.id === id),
+  };
+  let now = NOMINATING;
+  const pushes: any[] = [];
+  const service = new AwardService(repo, { broadcastToStudents: async (message: any) => { pushes.push(message); return 1; } }, () => now);
+  return { db, service, pushes, go: (next: Date) => { now = next; cacheDeletePrefix('awards:'); } };
+}
+const student = (n: number) => ({ id: `s${n}`, matricNumber: `m${n}` });
+
+beforeEach(() => cacheDeletePrefix('awards:'));
+
+test('stages follow the clock, and voting waits for the finalists to be approved', () => {
+  const timing = { nominationsOpenedAt: null as Date | null, nominationsCloseAt: at('2026-12-25T11:00:00Z'), votingOpensAt: at('2026-12-25T23:00:00Z'), votingClosesAt: at('2026-12-26T23:00:00Z'), finalistsApprovedAt: null as Date | null };
+  assert.equal(awardStage(timing, NOMINATING), 'setup');
+  timing.nominationsOpenedAt = NOMINATING;
+  assert.equal(awardStage(timing, NOMINATING), 'nominations');
+  assert.equal(awardStage(timing, at('2026-12-25T11:00:00Z')), 'shortlist');
+  assert.equal(awardStage(timing, VOTING), 'shortlist');
+  timing.finalistsApprovedAt = SHORTLISTING;
+  assert.equal(awardStage(timing, VOTING), 'voting');
+  assert.equal(awardStage(timing, RESULTS), 'results');
+});
+
+test('shortlist, winners and names', () => {
+  const nominee = (nomineeId: string, count: number) => ({ nomineeId, name: nomineeId, count });
+  assert.deepEqual(suggestFinalists([nominee('a', 1), nominee('b', 5), nominee('c', 2), nominee('d', 3), nominee('e', 4)]), ['b', 'e', 'd', 'c']);
+  assert.equal(suggestFinalists('abcdefgh'.split('').map((id) => nominee(id, 1))).length, 6);
+  assert.deepEqual(winnersOf([{ id: 'a', votes: 2 }, { id: 'b', votes: 2 }, { id: 'c', votes: 1 }]), ['a', 'b']);
+  assert.deepEqual(winnersOf([{ id: 'a', votes: 0 }, { id: 'b', votes: 0 }]), []);
+  assert.deepEqual(winnersOf([{ id: 'a', votes: 0 }]), ['a']);
+  assert.equal(friendlyName('AHUNWAN-SOLOMON, Rejoice Imade'), 'Rejoice Imade Ahunwan-Solomon');
+  assert.equal(friendlyName('Deborah'), 'Deborah');
+});
+
+test('the whole run: open, nominate, approve, vote, reveal', async () => {
+  const { db, service, pushes, go } = setup();
+  await assert.rejects(service.nominate(student(1), 'c1', 'p2'), /not opened yet/);
+  await service.openNominations();
+  await assert.rejects(service.openNominations(), /already open/);
+  assert.equal(pushes.length, 1);
+
+  await service.nominate(student(1), 'c1', 'p2');
+  await service.nominate(student(1), 'c1', 'p3');
+  await service.nominate(student(2), 'c1', 'p3');
+  await service.nominate(student(3), 'c1', 'p3');
+  await service.nominate(student(4), 'c1', 'p4');
+  await assert.rejects(service.nominate(student(1), 'c1', 'nobody'), /class list/);
+  assert.equal(db.nominations.length, 4, 'one nomination per student per category');
+  await assert.rejects(service.vote(student(1), 'c1', 'x'), /still open/);
+  await assert.rejects(service.approveFinalists(), /still open/);
+
+  go(SHORTLISTING);
+  await assert.rejects(service.nominate(student(5), 'c1', 'p2'), /Nominations have closed/);
+  const board = await service.forStaff();
+  assert.deepEqual(board.categories[0].nominees.map((row) => [row.name, row.count]), [['First3 Surname3', 3], ['First4 Surname4', 1]]);
+  await service.approveFinalists();
+  assert.deepEqual((await service.forStudent(student(1))).categories[0].finalists, [], 'finalists stay secret until voting');
+  await service.announceVoting();
+  assert.equal(pushes.length, 1);
+
+  go(VOTING);
+  await service.announceVoting();
+  await service.announceVoting();
+  assert.equal(pushes.length, 2, 'voting is announced once');
+  await service.vote(student(1), 'c1', 'f-c1-p3');
+  await service.vote(student(1), 'c1', 'f-c1-p4');
+  await service.vote(student(2), 'c1', 'f-c1-p4');
+  await service.vote(student(3), 'c1', 'f-c1-p3');
+  await assert.rejects(service.vote(student(1), 'c2', 'f-c1-p4'), /not in this category/);
+  assert.equal(db.votes.length, 3);
+  await assert.rejects(service.reveal('c1'), /Voting is open/);
+
+  go(RESULTS);
+  assert.equal((await service.forStudent(student(1))).categories[0].winners, null);
+  assert.equal((await service.forStaff()).categories[0].winners, null, 'reps do not see winners early either');
+  await service.reveal('c1');
+  assert.deepEqual((await service.forStudent(student(1))).categories.map((row) => row.winners), [['First4 Surname4'], null]);
+});
+
+test('answers and stored rows never say who nominated whom', async () => {
+  const { db, service } = setup();
+  await service.openNominations();
+  await service.nominate(student(1), 'c1', 'p2');
+  assert.equal(db.nominations[0].voterKey, voterKey('s1'));
+  assert.ok(!JSON.stringify(db.nominations).includes('s1') && !JSON.stringify(await service.forStaff()).includes(voterKey('s1')));
+  assert.ok(!JSON.stringify(await service.classmates()).includes('m2'), 'no matric numbers in the name list');
+});
+
+test('leaving yourself out is quiet and works until voting; nominating yourself undoes it', async () => {
+  const { service, go } = setup();
+  await service.openNominations();
+  await service.optOut(student(3), 'c1', true);
+  await service.nominate(student(1), 'c1', 'p3');
+  assert.deepEqual((await service.forStaff()).categories[0].nominees, []);
+  assert.equal((await service.forStudent(student(1))).categories[0].nominee?.id, 'p3', 'the nominator is not told');
+  await service.nominate(student(3), 'c1', 'p3');
+  assert.equal((await service.forStaff()).categories[0].nominees[0].count, 2);
+
+  go(SHORTLISTING);
+  await service.approveFinalists();
+  await service.optOut(student(3), 'c1', true);
+  go(VOTING);
+  assert.deepEqual((await service.forStudent(student(1))).categories[0].finalists, []);
+  await assert.rejects(service.optOut(student(3), 'c1', true), /can no longer change/);
+});
+
+test('reps can hide a nominee, choose finalists and change times safely', async () => {
+  const { service, go } = setup();
+  await service.openNominations();
+  for (const n of [1, 2, 3]) await service.nominate(student(n), 'c1', `p${n}`);
+  go(SHORTLISTING);
+  await service.hideNominee('c1', 'p1', true);
+  assert.deepEqual((await service.forStaff()).categories[0].finalistIds, ['p2', 'p3']);
+  await assert.rejects(service.setFinalists('c1', ['p1']), /must have been nominated/);
+  await service.setFinalists('c1', ['p3']);
+  await assert.rejects(service.changeTimes({ votingClosesAt: '2026-12-25T10:00:00Z' }), /must close after it opens/);
+  await service.approveFinalists();
+  await assert.rejects(service.changeTimes({ nominationsCloseAt: '2026-12-25T20:00:00Z' }), /can no longer reopen/);
+  go(VOTING);
+  await service.changeTimes({ votingClosesAt: '2026-12-27T10:00:00Z' });
+  go(RESULTS);
+  assert.equal((await service.forStaff()).stage, 'voting');
+});
+
+test('suggestions: a few each, and one can become a category', async () => {
+  const { service } = setup();
+  await service.openNominations();
+  for (let n = 0; n < 5; n += 1) await service.suggest(student(1), `Idea ${n}`);
+  await assert.rejects(service.suggest(student(1), 'One more'), /up to 5/);
+  const board = await service.addCategory({ section: 'Fun', title: 'Best Laugh', suggestionId: 's0' });
+  assert.equal(board.categories.at(-1)?.title, 'Best Laugh');
+  assert.equal(board.suggestions.length, 4);
+  await assert.rejects(service.addCategory({ section: 'Fun', title: 'best laugh' }), /already exists/);
+});

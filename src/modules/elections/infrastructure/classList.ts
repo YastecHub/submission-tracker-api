@@ -31,6 +31,15 @@ const JAMB_PATTERN = /^20\d{10}[A-Z]{2,3}$/;
 
 const nameKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
+/** Awards point at the class-list entry, so they follow when two entries for one student are joined. */
+async function moveAwards(tx: Prisma.TransactionClient, from: string, to: string): Promise<void> {
+  await tx.awardNomination.updateMany({ where: { nomineeId: from }, data: { nomineeId: to } });
+  const finals = await tx.awardFinalist.findMany({ where: { nomineeId: to }, select: { categoryId: true } });
+  await tx.awardFinalist.updateMany({ where: { nomineeId: from, categoryId: { notIn: finals.map((row) => row.categoryId) } }, data: { nomineeId: to } });
+  const excluded = await tx.awardExclusion.findMany({ where: { nomineeId: to }, select: { categoryId: true } });
+  await tx.awardExclusion.updateMany({ where: { nomineeId: from, categoryId: { notIn: excluded.map((row) => row.categoryId) } }, data: { nomineeId: to } });
+}
+
 /**
  * Moves everything saved under a student's temporary ID (email placeholder or JAMB number) to their real number.
  * Where the number already has an entry for the same event or election, that entry is kept.
@@ -39,7 +48,10 @@ async function moveToNumber(tx: Prisma.TransactionClient, from: string, to: stri
   // Tokens carry the old ID, so the student signs in again (same email and password).
   await tx.studentAccount.updateMany({ where: { matricNumber: from }, data: { matricNumber: to, passwordChangedAt: new Date() } });
 
-  if (await tx.studentRoster.findUnique({ where: { matricNumber: to }, select: { id: true } })) {
+  const target = await tx.studentRoster.findUnique({ where: { matricNumber: to }, select: { id: true } });
+  if (target) {
+    const old = await tx.studentRoster.findUnique({ where: { matricNumber: from }, select: { id: true } });
+    if (old) await moveAwards(tx, old.id, target.id);
     await tx.studentRoster.deleteMany({ where: { matricNumber: from } });
   } else {
     await tx.studentRoster.updateMany({ where: { matricNumber: from }, data: { matricNumber: to } });

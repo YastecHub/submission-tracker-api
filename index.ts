@@ -24,6 +24,8 @@ import { syncCourseCatalog } from './src/modules/gpa/infrastructure/catalogSync'
 import { electionAdminRoutes, studentElectionRoutes } from './src/routes/elections';
 import { startElectionScheduler } from './src/modules/elections/application/electionScheduler';
 import { birthdayRoutes } from './src/routes/birthdays';
+import { awardRoutes } from './src/routes/awards';
+import { startAwardScheduler } from './src/modules/awards/application/awardService';
 import { startBirthdayScheduler } from './src/modules/birthdays/application/birthdayCelebrator';
 import { syncClassList } from './src/modules/elections/infrastructure/classList';
 import { startSocketServer } from './src/realtime/socketServer';
@@ -172,6 +174,7 @@ app.use('/api/payment-receipts', paymentReceiptRoutes);
 app.use('/api/bulletin', announcementRoutes);
 app.use('/api/gpa', gpaRoutes);
 app.use('/api/birthdays', birthdayRoutes);
+app.use('/api/awards', awardRoutes);
 app.use('/api/elections', studentElectionRoutes);
 app.use('/api/election-admin', electionAdminRoutes);
 app.use('/api', transactionRoutes);
@@ -231,9 +234,10 @@ const server = app.listen(PORT, HOST);
 let stopNotificationWorker = () => { };
 let stopElectionScheduler = () => { };
 let stopBirthdayScheduler = () => { };
+let stopAwardScheduler = () => { };
 // Live updates (elections) share the API's port.
 const sockets = startSocketServer(server, isAllowedOrigin);
-server.on('close', () => { stopNotificationWorker(); stopElectionScheduler(); stopBirthdayScheduler(); });
+server.on('close', () => { stopNotificationWorker(); stopElectionScheduler(); stopBirthdayScheduler(); stopAwardScheduler(); });
 
 server.on('error', (error: NodeJS.ErrnoException) => {
   if (error.code === 'EADDRINUSE') {
@@ -249,6 +253,7 @@ const shutdown = (signal: string) => {
   stopNotificationWorker();
   stopElectionScheduler();
   stopBirthdayScheduler();
+  stopAwardScheduler();
   sockets.disconnectSockets(true);
   server.close(() => {
     logger.info('API server closed cleanly.');
@@ -279,6 +284,7 @@ server.on('listening', async () => {
     stopNotificationWorker = startNotificationDeliveryWorker();
     stopElectionScheduler = startElectionScheduler();
     stopBirthdayScheduler = startBirthdayScheduler();
+    stopAwardScheduler = startAwardScheduler();
     // The GPA course list lives in prisma/data/course-catalog.csv; keep the database in step with it.
     syncCourseCatalog(prisma)
       .then((result) => {

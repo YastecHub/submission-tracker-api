@@ -100,6 +100,9 @@ model StudentRoster {
   email        String?  @unique
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  awardNominations AwardNomination[]
+  awardExclusions  AwardExclusion[]
+  awardFinals      AwardFinalist[]
 }
 
 model StudentRegistrationOtp {
@@ -752,4 +755,95 @@ model ElectionAuditLog {
   election    Election @relation(fields: [electionId], references: [id], onDelete: Cascade)
 
   @@index([electionId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Class awards (for fun). Nominations and votes carry a scrambled key, never the student.
+// ---------------------------------------------------------------------------
+
+/// One row ("current"): the dates and how far the awards have got.
+model AwardSettings {
+  id                  String    @id
+  /// Set when a class rep opens nominations.
+  nominationsOpenedAt DateTime?
+  nominationsCloseAt  DateTime
+  votingOpensAt       DateTime
+  votingClosesAt      DateTime
+  finalistsApprovedAt DateTime?
+  votingNotifiedAt    DateTime?
+}
+
+model AwardCategory {
+  id              String            @id @default(uuid())
+  section         String
+  title           String
+  sortOrder       Int               @default(0)
+  isHidden        Boolean           @default(false)
+  /// A class rep picked the finalists, instead of the most nominated.
+  finalistsChosen Boolean           @default(false)
+  revealedAt      DateTime?
+  createdAt       DateTime          @default(now())
+  nominations     AwardNomination[]
+  exclusions      AwardExclusion[]
+  finalists       AwardFinalist[]
+  votes           AwardVote[]
+}
+
+model AwardNomination {
+  id         String        @id @default(uuid())
+  categoryId String
+  voterKey   String
+  nomineeId  String
+  category   AwardCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  nominee    StudentRoster @relation(fields: [nomineeId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, voterKey])
+  @@index([categoryId, nomineeId])
+  @@index([voterKey])
+}
+
+/// Keeps someone out of a category: they asked, or a class rep hid the nomination.
+model AwardExclusion {
+  categoryId String
+  nomineeId  String
+  optedOut   Boolean       @default(false)
+  hidden     Boolean       @default(false)
+  category   AwardCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  nominee    StudentRoster @relation(fields: [nomineeId], references: [id], onDelete: Cascade)
+
+  @@id([categoryId, nomineeId])
+}
+
+model AwardFinalist {
+  id         String        @id @default(uuid())
+  categoryId String
+  nomineeId  String
+  category   AwardCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  nominee    StudentRoster @relation(fields: [nomineeId], references: [id], onDelete: Cascade)
+  votes      AwardVote[]
+
+  @@unique([categoryId, nomineeId])
+}
+
+model AwardVote {
+  id         String        @id @default(uuid())
+  categoryId String
+  voterKey   String
+  finalistId String
+  category   AwardCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  finalist   AwardFinalist @relation(fields: [finalistId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, voterKey])
+  @@index([finalistId])
+  @@index([voterKey])
+}
+
+/// A category a student would like added.
+model AwardSuggestion {
+  id        String   @id @default(uuid())
+  voterKey  String
+  text      String
+  createdAt DateTime @default(now())
+
+  @@index([voterKey])
 }

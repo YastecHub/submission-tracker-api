@@ -1,0 +1,378 @@
+import { createHmac } from 'node:crypto';
+import { AppError, badRequest, notFound } from '../../../shared/errors/AppError';
+import { cacheDeletePrefix, cacheGet, cacheSet } from '../../../utils/cache';
+import { emitToSignedIn } from '../../../realtime/hub';
+import logger from '../../../lib/logger';
+import { pushNotificationService, type PushNotificationService } from '../../notifications/pushNotificationService';
+import {
+  awardStage, friendlyName, MAX_FINALISTS, MAX_SUGGESTIONS_EACH, rankNominees, suggestFinalists, winnersOf, type AwardStage,
+} from '../domain/awardRules';
+import { awardRepository, type AwardRepository } from '../infrastructure/awardRepository';
+
+type Student = { id: string; matricNumber: string };
+
+const lagos = (date: Date) => date.toLocaleString('en-GB', { timeZone: 'Africa/Lagos', weekday: 'long', hour: 'numeric', minute: '2-digit', hour12: true });
+
+/**
+ * Stands in for the student on nominations and votes. It is the same every time, so each
+ * student counts once and can see their own choices, but the tables don't say who it is.
+ */
+export function voterKey(studentId: string): string {
+  return createHmac('sha256', process.env.JWT_SECRET ?? '').update(`awards:${studentId}`).digest('hex');
+}
+
+function text(value: unknown, label: string, max: number): string {
+  const trimmed = typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+  if (!trimmed) throw badRequest(`${label} is required.`);
+  if (trimmed.length > max) throw badRequest(`${label} is too long (${max} characters max).`);
+  return trimmed;
+}
+
+const WRONG_STAGE: Record<AwardStage, string> = {
+  setup: 'Nominations have not opened yet.',
+  nominations: 'Nominations are still open.',
+  shortlist: 'Nominations have closed. The finalists are being picked.',
+  voting: 'Voting is open now, so this can no longer change.',
+  results: 'Voting has closed.',
+};
+
+export class AwardService {
+  constructor(
+    private readonly repo: AwardRepository = awardRepository,
+    private readonly push: Pick<PushNotificationService, 'broadcastToStudents'> = pushNotificationService,
+    private readonly clock: () => Date = () => new Date(),
+  ) {}
+
+  private async cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+    const hit = cacheGet<T>(`awards:${key}`);
+    if (hit !== null) return hit;
+    const value = await load();
+    cacheSet(`awards:${key}`, value, ttlMs);
+    return value;
+  }
+
+  /** Clears what everyone shares and tells open pages to reload. */
+  private changed(): void {
+    cacheDeletePrefix('awards:');
+    emitToSignedIn('awards:changed', {});
+  }
+
+  private async settings() {
+    const settings = await this.cached('settings', 5_000, () => this.repo.settings());
+    if (!settings) throw notFound('The awards are not set up.');
+    return settings;
+  }
+
+  private async stage(): Promise<AwardStage> {
+    return awardStage(await this.settings(), this.clock());
+  }
+
+  private async requireStage(...allowed: AwardStage[]): Promise<void> {
+    const stage = await this.stage();
+    if (!allowed.includes(stage)) throw new AppError(409, WRONG_STAGE[stage]);
+  }
+
+  private categories() { return this.cached('categories', 5_000, () => this.repo.categories()); }
+  private finalists() { return this.cached('finalists', 5_000, () => this.repo.finalists()); }
+  private people() { return this.cached('people', 60_000, () => this.repo.people()); }
+
+  private async names(): Promise<Map<string, string>> {
+    return new Map((await this.people()).map((person) => [person.id, friendlyName(person.fullName)]));
+  }
+
+  private async category(id: string) {
+    const category = (await this.categories()).find((item) => item.id === id);
+    if (!category) throw notFound('That category no longer exists.');
+    return category;
+  }
+
+  private async openCategory(id: string) {
+    const category = await this.category(id);
+    if (category.isHidden) throw notFound('That category no longer exists.');
+    return category;
+  }
+
+  /** Winners' names, only for categories that have been revealed. */
+  private async revealedWinners(): Promise<Map<string, string[]>> {
+    return this.cached('winners', 60_000, async () => {
+      const [categories, finalists, votes, names] = await Promise.all([this.categories(), this.finalists(), this.repo.voteCounts(), this.names()]);
+      return new Map(categories.filter((category) => category.revealedAt).map((category) => {
+        const mine = finalists.filter((finalist) => finalist.categoryId === category.id);
+        const winners = winnersOf(mine.map((finalist) => ({ id: finalist.id, votes: votes.get(finalist.id) ?? 0 })));
+        return [category.id, mine.filter((finalist) => winners.includes(finalist.id)).map((finalist) => names.get(finalist.nomineeId) ?? 'Unknown')];
+      }));
+    });
+  }
+
+  private times(settings: Awaited<ReturnType<AwardService['settings']>>) {
+    return { nominationsCloseAt: settings.nominationsCloseAt, votingOpensAt: settings.votingOpensAt, votingClosesAt: settings.votingClosesAt };
+  }
+
+  // ---- Students --------------------------------------------------------------
+
+  async forStudent(student: Student) {
+    const settings = await this.settings();
+    const stage = awardStage(settings, this.clock());
+    if (stage === 'setup') return { stage, ...this.times(settings), meId: null, categories: [] };
+    const key = voterKey(student.id);
+    const meId = await this.repo.personId(student.matricNumber);
+    const [categories, nominations, optOuts, finalists, votes, names, winners] = await Promise.all([
+      this.categories(),
+      this.repo.myNominations(key),
+      meId ? this.repo.myExclusions(meId) : Promise.resolve([]),
+      stage === 'voting' || stage === 'results' ? this.finalists() : Promise.resolve([]),
+      stage === 'voting' || stage === 'results' ? this.repo.myVotes(key) : Promise.resolve([]),
+      this.names(),
+      stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
+    ]);
+    const nominated = new Map(nominations.map((row) => [row.categoryId, row.nomineeId]));
+    const voted = new Map(votes.map((row) => [row.categoryId, row.finalistId]));
+    const out = new Set(optOuts.map((row) => row.categoryId));
+    return {
+      stage,
+      ...this.times(settings),
+      meId,
+      categories: categories.filter((category) => !category.isHidden).map((category) => {
+        const nomineeId = nominated.get(category.id) ?? null;
+        return {
+          id: category.id,
+          section: category.section,
+          title: category.title,
+          nominee: nomineeId ? { id: nomineeId, name: names.get(nomineeId) ?? 'Unknown' } : null,
+          optedOut: out.has(category.id),
+          finalists: finalists.filter((finalist) => finalist.categoryId === category.id)
+            .map((finalist) => ({ id: finalist.id, name: names.get(finalist.nomineeId) ?? 'Unknown' }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+          myVote: voted.get(category.id) ?? null,
+          winners: winners.get(category.id) ?? null,
+        };
+      }),
+    };
+  }
+
+  /** Names to pick from. No matric numbers. */
+  async classmates() {
+    return (await this.people()).map((person) => ({ id: person.id, name: friendlyName(person.fullName) })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async nominate(student: Student, categoryId: string, nomineeInput: unknown) {
+    await this.requireStage('nominations');
+    await this.openCategory(categoryId);
+    const nomineeId = typeof nomineeInput === 'string' && nomineeInput ? nomineeInput : null;
+    if (nomineeId && !(await this.people()).some((person) => person.id === nomineeId)) throw badRequest('Choose a name from the class list.');
+    await this.repo.nominate(categoryId, voterKey(student.id), nomineeId);
+    // Putting yourself forward undoes an earlier "leave me out".
+    if (nomineeId && nomineeId === await this.repo.personId(student.matricNumber)) await this.repo.setExclusion(categoryId, nomineeId, { optedOut: false });
+    return { saved: true };
+  }
+
+  /** "Leave me out of this category". Nobody else is told. */
+  async optOut(student: Student, categoryId: string, optedOut: boolean) {
+    await this.requireStage('nominations', 'shortlist');
+    await this.openCategory(categoryId);
+    const meId = await this.repo.personId(student.matricNumber);
+    if (!meId) throw notFound('You are not on the class list.');
+    await this.repo.setExclusion(categoryId, meId, { optedOut });
+    if (optedOut) {
+      await this.repo.removeFinalist(categoryId, meId);
+      cacheDeletePrefix('awards:finalists');
+    }
+    return { optedOut };
+  }
+
+  async vote(student: Student, categoryId: string, finalistInput: unknown) {
+    await this.requireStage('voting');
+    await this.openCategory(categoryId);
+    const finalistId = typeof finalistInput === 'string' && finalistInput ? finalistInput : null;
+    if (finalistId && !(await this.finalists()).some((finalist) => finalist.id === finalistId && finalist.categoryId === categoryId)) {
+      throw badRequest('That finalist is not in this category any more. Refresh and choose again.');
+    }
+    await this.repo.vote(categoryId, voterKey(student.id), finalistId);
+    return { saved: true };
+  }
+
+  async suggest(student: Student, input: unknown) {
+    await this.requireStage('nominations');
+    const suggestion = text(input, 'Your idea', 120);
+    const key = voterKey(student.id);
+    if ((await this.repo.suggestionCount(key)) >= MAX_SUGGESTIONS_EACH) throw new AppError(409, `You can suggest up to ${MAX_SUGGESTIONS_EACH} categories.`);
+    await this.repo.addSuggestion(key, suggestion);
+    return { saved: true };
+  }
+
+  // ---- Class reps ------------------------------------------------------------
+
+  /** Counts only: neither this nor any other answer says who nominated or voted for whom. */
+  private async shortlist() {
+    const [counts, exclusions, names] = await Promise.all([this.repo.nominationCounts(), this.repo.exclusions(), this.names()]);
+    const state = new Map(exclusions.map((row) => [`${row.categoryId}:${row.nomineeId}`, row]));
+    return (categoryId: string) => rankNominees(counts
+      .filter((row) => row.categoryId === categoryId && !state.get(`${categoryId}:${row.nomineeId}`)?.optedOut)
+      .map((row) => ({ nomineeId: row.nomineeId, name: names.get(row.nomineeId) ?? 'Unknown', count: row.count, hidden: !!state.get(`${categoryId}:${row.nomineeId}`)?.hidden })));
+  }
+
+  async forStaff() {
+    const settings = await this.settings();
+    const stage = awardStage(settings, this.clock());
+    const [categories, nomineesOf, finalists, suggestions, nominators, voters, winners] = await Promise.all([
+      this.categories(), this.shortlist(), this.finalists(), this.repo.suggestions(), this.repo.nominatorCount(), this.repo.voterCount(),
+      stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
+    ]);
+    return {
+      stage,
+      ...this.times(settings),
+      finalistsApproved: !!settings.finalistsApprovedAt,
+      nominators,
+      voters,
+      suggestions,
+      categories: categories.map((category) => {
+        const nominees = nomineesOf(category.id);
+        const chosen = finalists.filter((finalist) => finalist.categoryId === category.id).map((finalist) => finalist.nomineeId);
+        return {
+          id: category.id,
+          section: category.section,
+          title: category.title,
+          isHidden: category.isHidden,
+          nominees,
+          finalistIds: category.finalistsChosen ? chosen : suggestFinalists(nominees.filter((nominee) => !nominee.hidden)),
+          winners: winners.get(category.id) ?? null,
+        };
+      }),
+    };
+  }
+
+  async openNominations() {
+    const settings = await this.settings();
+    if (settings.nominationsOpenedAt) throw new AppError(409, 'Nominations are already open.');
+    if (settings.nominationsCloseAt <= this.clock()) throw badRequest('The closing time for nominations has passed. Change it first.');
+    if (await this.repo.claimOpening(this.clock())) {
+      void this.push.broadcastToStudents({
+        title: 'Class Awards: nominations are open! 🏆',
+        body: `Nominate yourself or a coursemate. Closes ${lagos(settings.nominationsCloseAt)}.`,
+        url: '/student/awards', tag: 'awards-nominations', priority: 'important',
+      }).catch(() => undefined);
+    }
+    this.changed();
+    return this.forStaff();
+  }
+
+  async changeTimes(input: Record<string, unknown>) {
+    const settings = await this.settings();
+    const now = this.clock();
+    const next = this.times(settings);
+    for (const field of ['nominationsCloseAt', 'votingOpensAt', 'votingClosesAt'] as const) {
+      if (input[field] === undefined) continue;
+      const date = new Date(String(input[field]));
+      if (Number.isNaN(date.getTime())) throw badRequest('Choose a valid date and time.');
+      next[field] = date;
+    }
+    const moved = (field: keyof typeof next) => next[field].getTime() !== settings[field].getTime();
+    if (moved('nominationsCloseAt') && settings.finalistsApprovedAt) throw new AppError(409, 'The finalists are approved, so nominations can no longer reopen.');
+    if (moved('votingOpensAt') && settings.finalistsApprovedAt && settings.votingOpensAt <= now) throw new AppError(409, 'Voting has already opened.');
+    if (moved('votingClosesAt') && (await this.categories()).some((category) => category.revealedAt)) throw new AppError(409, 'Winners have been revealed, so voting can no longer reopen.');
+    if (next.votingOpensAt < next.nominationsCloseAt) throw badRequest('Voting must open after nominations close.');
+    if (next.votingClosesAt <= next.votingOpensAt) throw badRequest('Voting must close after it opens.');
+    await this.repo.updateSettings(next);
+    this.changed();
+    return this.forStaff();
+  }
+
+  async addCategory(input: Record<string, unknown>) {
+    await this.requireStage('setup', 'nominations');
+    const section = text(input.section, 'Section', 60);
+    const title = text(input.title, 'Title', 120);
+    const categories = await this.categories();
+    if (categories.some((category) => category.title.toLowerCase() === title.toLowerCase())) throw badRequest('That category already exists.');
+    // Placed at the end of its section.
+    const inSection = categories.filter((category) => category.section === section);
+    await this.repo.createCategory({ section, title, sortOrder: (inSection.length ? inSection : categories).reduce((max, category) => Math.max(max, category.sortOrder), 0) + (inSection.length ? 0 : 1) });
+    if (typeof input.suggestionId === 'string') await this.repo.removeSuggestion(input.suggestionId);
+    this.changed();
+    return this.forStaff();
+  }
+
+  async editCategory(id: string, input: Record<string, unknown>) {
+    await this.requireStage('setup', 'nominations', 'shortlist');
+    await this.category(id);
+    await this.repo.updateCategory(id, {
+      ...(input.title !== undefined ? { title: text(input.title, 'Title', 120) } : {}),
+      ...(typeof input.isHidden === 'boolean' ? { isHidden: input.isHidden } : {}),
+    });
+    this.changed();
+    return this.forStaff();
+  }
+
+  async dismissSuggestion(id: string) {
+    await this.repo.removeSuggestion(id);
+    return this.forStaff();
+  }
+
+  /** Hides a nomination (e.g. it looks like mockery). Also takes them out of the finalists. */
+  async hideNominee(categoryId: string, nomineeId: string, hidden: boolean) {
+    const category = await this.category(categoryId);
+    if (category.revealedAt) throw new AppError(409, 'This award has already been revealed.');
+    if (!(await this.people()).some((person) => person.id === nomineeId)) throw notFound('That student is not on the class list.');
+    await this.repo.setExclusion(categoryId, nomineeId, { hidden });
+    if (hidden) await this.repo.removeFinalist(categoryId, nomineeId);
+    this.changed();
+    return this.forStaff();
+  }
+
+  async setFinalists(categoryId: string, input: unknown) {
+    await this.requireStage('shortlist');
+    await this.category(categoryId);
+    const ids = Array.isArray(input) ? [...new Set(input.filter((id): id is string => typeof id === 'string'))] : null;
+    if (!ids) throw badRequest('Choose the finalists.');
+    if (ids.length > MAX_FINALISTS) throw badRequest(`Choose at most ${MAX_FINALISTS} finalists.`);
+    const allowed = new Set((await this.shortlist())(categoryId).filter((nominee) => !nominee.hidden).map((nominee) => nominee.nomineeId));
+    if (ids.some((id) => !allowed.has(id))) throw badRequest('Finalists must have been nominated in this category.');
+    await this.repo.chooseFinalists(categoryId, ids);
+    this.changed();
+    return this.forStaff();
+  }
+
+  async approveFinalists() {
+    await this.requireStage('shortlist');
+    if ((await this.settings()).finalistsApprovedAt) throw new AppError(409, 'The finalists are already approved.');
+    const [categories, nomineesOf, finalists] = await Promise.all([this.categories(), this.shortlist(), this.finalists()]);
+    const suggested = categories.filter((category) => !category.isHidden && !category.finalistsChosen)
+      .flatMap((category) => suggestFinalists(nomineesOf(category.id).filter((nominee) => !nominee.hidden)).map((nomineeId) => ({ categoryId: category.id, nomineeId })));
+    if (!suggested.length && !finalists.length) throw badRequest('Nobody has been nominated yet.');
+    await this.repo.approve(suggested, this.clock());
+    this.changed();
+    return this.forStaff();
+  }
+
+  /** Reveals one award, or all the remaining ones, on every open page at once. */
+  async reveal(categoryId: string | null) {
+    await this.requireStage('results');
+    if (categoryId) await this.openCategory(categoryId);
+    const ids = categoryId ? [categoryId] : (await this.categories()).filter((category) => !category.isHidden).map((category) => category.id);
+    await this.repo.reveal(ids, this.clock());
+    this.changed();
+    return this.forStaff();
+  }
+
+  /** Tells students once when voting opens. */
+  async announceVoting(): Promise<void> {
+    const settings = await this.repo.settings();
+    if (!settings || settings.votingNotifiedAt || awardStage(settings, this.clock()) !== 'voting') return;
+    if (!(await this.repo.claimVotingNotice(this.clock()))) return;
+    this.changed();
+    await this.push.broadcastToStudents({
+      title: 'Class Awards: voting is open! 🗳️',
+      body: `Pick your winners. Voting closes ${lagos(settings.votingClosesAt)}.`,
+      url: '/student/awards', tag: 'awards-voting', priority: 'important',
+    });
+  }
+}
+
+export const awardService = new AwardService();
+
+export function startAwardScheduler(intervalMs = 30_000): () => void {
+  const timer = setInterval(() => {
+    awardService.announceVoting().catch((error: unknown) => logger.warn('[awards] voting notice failed', { error }));
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
