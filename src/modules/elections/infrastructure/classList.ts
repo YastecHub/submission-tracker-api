@@ -53,11 +53,12 @@ async function moveToNumber(tx: Prisma.TransactionClient, from: string, to: stri
 
   const target = await tx.studentRoster.findUnique({ where: { matricNumber: to }, select: { id: true } });
   if (target) {
-    const old = await tx.studentRoster.findUnique({ where: { matricNumber: from }, select: { id: true, gender: true, isDirectEntry: true } });
+    const old = await tx.studentRoster.findUnique({ where: { matricNumber: from }, select: { id: true, gender: true, isDirectEntry: true, awardPhotoUrl: true, awardPhotoId: true } });
     if (old) {
       await moveAwards(tx, old.id, target.id);
       if (old.gender) await tx.studentRoster.updateMany({ where: { id: target.id, gender: null }, data: { gender: old.gender } });
       if (old.isDirectEntry) await tx.studentRoster.updateMany({ where: { id: target.id }, data: { isDirectEntry: true } });
+      if (old.awardPhotoUrl) await tx.studentRoster.updateMany({ where: { id: target.id, awardPhotoUrl: null }, data: { awardPhotoUrl: old.awardPhotoUrl, awardPhotoId: old.awardPhotoId } });
     }
     await tx.studentRoster.deleteMany({ where: { matricNumber: from } });
   } else {

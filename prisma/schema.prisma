@@ -105,6 +105,9 @@ model StudentRoster {
   /// "male" or "female", marked by a class rep; empty until then.
   gender           String?
   isDirectEntry    Boolean  @default(false)
+  /// Headshot for the class awards, added by a class rep, and its id in Cloudinary.
+  awardPhotoUrl    String?
+  awardPhotoId     String?
   awardNominations AwardNomination[]
   awardExclusions  AwardExclusion[]
   awardFinals      AwardFinalist[]

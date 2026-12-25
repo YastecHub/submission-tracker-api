@@ -17,6 +17,8 @@ export const addCategory = created((req) => awardService.addCategory(req.body ??
 export const editCategory = ok((req) => awardService.editCategory(routeParam(req.params.id), req.body ?? {}));
 export const getPeople = ok(() => awardService.peopleForStaff());
 export const markPerson = ok((req) => awardService.markPerson(routeParam(req.params.id), req.body ?? {}));
+export const setPhoto = ok((req) => awardService.setPhoto(routeParam(req.params.id), req.file));
+export const removePhoto = ok((req) => awardService.removePhoto(routeParam(req.params.id)));
 export const dismissSuggestion = ok((req) => awardService.dismissSuggestion(routeParam(req.params.id)));
 export const hideNominee = ok((req) => awardService.hideNominee(routeParam(req.params.id), routeParam(req.params.nomineeId), req.body?.hidden === true));
 export const setFinalists = ok((req) => awardService.setFinalists(routeParam(req.params.id), req.body?.nomineeIds));

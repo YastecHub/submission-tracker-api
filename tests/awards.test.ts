@@ -15,7 +15,7 @@ function setup() {
   const db = {
     settings: { id: 'current', nominationsOpenedAt: null as Date | null, nominationsCloseAt: at('2026-12-25T11:00:00Z'), votingOpensAt: at('2026-12-25T23:00:00Z'), votingClosesAt: at('2026-12-26T23:00:00Z'), finalistsApprovedAt: null as Date | null, votingNotifiedAt: null as Date | null },
     categories: ['c1', 'c2'].map((id, sortOrder) => ({ id, section: 'Fun', title: id, sortOrder, isHidden: false, forGender: null as string | null, directEntryOnly: false, finalistsChosen: false, revealedAt: null as Date | null, createdAt: new Date() })),
-    people: [1, 2, 3, 4, 5, 6].map((n) => ({ id: `p${n}`, fullName: `SURNAME${n}, First${n}`, matricNumber: `m${n}`, gender: null as string | null, isDirectEntry: false })),
+    people: [1, 2, 3, 4, 5, 6].map((n) => ({ id: `p${n}`, fullName: `SURNAME${n}, First${n}`, matricNumber: `m${n}`, gender: null as string | null, isDirectEntry: false, awardPhotoUrl: null as string | null, awardPhotoId: null as string | null })),
     classList: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'],
     nominations: [] as any[], exclusions: [] as any[], finalists: [] as any[], votes: [] as any[], suggestions: [] as any[],
   };
@@ -55,8 +55,13 @@ function setup() {
   };
   let now = NOMINATING;
   const pushes: any[] = [];
-  const service = new AwardService(repo, { broadcastToStudents: async (message: any) => { pushes.push(message); return 1; } }, () => now, () => db.classList);
-  return { db, service, pushes, go: (next: Date) => { now = next; cacheDeletePrefix('awards:'); } };
+  const removed: string[] = [];
+  let saved = 0;
+  const service = new AwardService(repo, { broadcastToStudents: async (message: any) => { pushes.push(message); return 1; } }, () => now, () => db.classList, {
+    save: async () => { const publicId = `photo${++saved}`; return { url: `https://res.cloudinary.com/x/image/upload/v1/${publicId}.jpg`, publicId }; },
+    remove: async (publicId) => { removed.push(publicId); },
+  });
+  return { db, service, pushes, removed, go: (next: Date) => { now = next; cacheDeletePrefix('awards:'); } };
 }
 const student = (n: number) => ({ id: `s${n}`, matricNumber: `m${n}` });
 
@@ -237,7 +242,7 @@ test('an older entry for the same student is recognised only when the name clear
 
 test('a student listed twice shows once, with the nominations added together', async () => {
   const { db, service } = setup();
-  db.people.push({ id: 'old', fullName: 'Surname2 First2', matricNumber: 'old-number', gender: null, isDirectEntry: false });
+  db.people.push({ id: 'old', fullName: 'Surname2 First2', matricNumber: 'old-number', gender: null, isDirectEntry: false, awardPhotoUrl: null, awardPhotoId: null });
   db.people.find((person) => person.id === 'p2')!.fullName = 'SURNAME2, First2 Middle';
   await service.openNominations();
   db.nominations.push({ categoryId: 'c1', voterKey: voterKey('s1'), nomineeId: 'old' }, { categoryId: 'c1', voterKey: 'x', nomineeId: 'old' }, { categoryId: 'c1', voterKey: 'y', nomineeId: 'p2' });
@@ -268,4 +273,28 @@ test('students mark themselves male or female once, and are asked only until the
   assert.equal((await service.forStudent(student(2))).categories[0].pickAgain, true);
   await service.setMyGender(student(1), 'male');
   await assert.rejects(service.setMyGender(student(1), 'female'), /Ask a class rep/);
+});
+
+test('headshots: reps add one per finalist, voters see it, and a replaced one is deleted', async () => {
+  const { service, removed, go } = setup();
+  await service.openNominations();
+  await service.nominate(student(1), 'c1', 'p2');
+  await service.nominate(student(1), 'c2', 'p2');
+  await service.nominate(student(2), 'c1', 'p3');
+  go(SHORTLISTING);
+  await service.approveFinalists();
+  assert.deepEqual((await service.forStaff()).finalists.map((person) => person.id), ['p2', 'p3'], 'once each, even in two awards');
+  const jpeg = { buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0]) };
+  await assert.rejects(service.setPhoto('nobody', jpeg), /class list/);
+  await assert.rejects(service.setPhoto('p2', undefined), /Choose a photo/);
+  await assert.rejects(service.setPhoto('p2', { buffer: Buffer.from('<svg/>') }), /Choose a photo/);
+  await service.setPhoto('p2', jpeg);
+  await service.setPhoto('p2', jpeg);
+  assert.deepEqual(removed, ['photo1']);
+  go(VOTING);
+  const finalists = async () => (await service.forStudent(student(1))).categories[0].finalists.map((finalist) => finalist.photoUrl);
+  assert.deepEqual(await finalists(), ['https://res.cloudinary.com/x/image/upload/c_fill,g_face,w_480,h_480,q_auto,f_auto/v1/photo2.jpg', null]);
+  await service.removePhoto('p2');
+  assert.deepEqual(await finalists(), [null, null]);
+  assert.deepEqual(removed, ['photo1', 'photo2']);
 });

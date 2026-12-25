@@ -1,3 +1,4 @@
+import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
 
 const upload = multer({
@@ -14,6 +15,21 @@ const upload = multer({
 });
 
 export default upload;
+
+/** One picture in the "photo" field, with errors the person uploading can act on. */
+export function handlePhoto(req: Request, res: Response, next: NextFunction): void {
+  upload.single('photo')(req, res, (error) => {
+    if (error instanceof multer.MulterError) {
+      res.status(400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? 'The photo must be under 5 MB.' : 'The photo could not be read.' });
+      return;
+    }
+    if (error) {
+      res.status(400).json({ error: (error as Error).message || 'The photo could not be read.' });
+      return;
+    }
+    next();
+  });
+}
 
 /** Largest receipt we take. The app shrinks photos before sending, so this only catches odd cases. */
 export const RECEIPT_MAX_BYTES = 10 * 1024 * 1024;

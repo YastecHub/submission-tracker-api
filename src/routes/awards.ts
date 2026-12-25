@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import {
   addCategory, approveFinalists, changeTimes, dismissSuggestion, editCategory, getAwards, getAwardsAdmin, getClassmates, getPeople, hideNominee,
-  markPerson, nominate, openNominations, optOut, revealAll, revealOne, setFinalists, setMyGender, suggestCategory, voteForFinalist,
+  markPerson, nominate, openNominations, optOut, removePhoto, revealAll, revealOne, setFinalists, setMyGender, setPhoto, suggestCategory, voteForFinalist,
 } from '../controllers/awardController';
 import { authMiddleware } from '../middleware/authMiddleware';
 import { requireRole } from '../middleware/requireRole';
 import { studentAuthMiddleware } from '../middleware/studentAuthMiddleware';
+import { handlePhoto } from '../middleware/uploadMiddleware';
 import { CLASS_ROLES } from '../modules/auth/domain/classRepAccess';
 
 /**
@@ -37,6 +38,8 @@ admin.post('/approve', approveFinalists);
 admin.post('/reveal', revealAll);
 admin.get('/people', getPeople);
 admin.put('/people/:id', markPerson);
+admin.put('/people/:id/photo', handlePhoto, setPhoto);
+admin.delete('/people/:id/photo', removePhoto);
 admin.post('/categories', addCategory);
 admin.patch('/categories/:id', editCategory);
 admin.put('/categories/:id/finalists', setFinalists);

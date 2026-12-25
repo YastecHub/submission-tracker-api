@@ -1,5 +1,4 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
-import multer from 'multer';
+import { Router } from 'express';
 import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import {
   addCandidate, addPosition, approvePublish, backToDraft, castBallot, checkReceipt, closeElection, createElection,
@@ -11,21 +10,7 @@ import {
 import { authMiddleware } from '../middleware/authMiddleware';
 import { requireRole } from '../middleware/requireRole';
 import { studentAuthMiddleware } from '../middleware/studentAuthMiddleware';
-import upload from '../middleware/uploadMiddleware';
-
-function handlePhoto(req: Request, res: Response, next: NextFunction): void {
-  upload.single('photo')(req, res, (error) => {
-    if (error instanceof multer.MulterError) {
-      res.status(400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? 'The photo must be under 5 MB.' : 'The photo could not be read.' });
-      return;
-    }
-    if (error) {
-      res.status(400).json({ error: (error as Error).message || 'The photo could not be read.' });
-      return;
-    }
-    next();
-  });
-}
+import { handlePhoto } from '../middleware/uploadMiddleware';
 
 // Per student, not per IP: a whole class may vote from one campus network.
 const ballotLimiter = rateLimit({

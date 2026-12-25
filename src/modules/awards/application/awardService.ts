@@ -2,13 +2,26 @@ import { createHmac } from 'node:crypto';
 import { AppError, badRequest, notFound } from '../../../shared/errors/AppError';
 import { cacheDeletePrefix, cacheGet, cacheSet } from '../../../utils/cache';
 import { emitToSignedIn } from '../../../realtime/hub';
+import { destroyImage, uploadImageBuffer } from '../../../lib/cloudinary';
 import logger from '../../../lib/logger';
+import { detectImageType } from '../../../shared/http/imageType';
 import { pushNotificationService, type PushNotificationService } from '../../notifications/pushNotificationService';
 import {
   audienceFromTitle, awardStage, duplicateEntries, fitsAudience, friendlyName, MAX_FINALISTS, MAX_SUGGESTIONS_EACH, rankNominees, suggestFinalists, winnersOf, type AwardStage,
 } from '../domain/awardRules';
 import { loadClassList } from '../../elections/infrastructure/classList';
 import { awardRepository, type AwardRepository } from '../infrastructure/awardRepository';
+
+/** Where headshots are kept. */
+export interface PhotoStore {
+  save(photo: Buffer): Promise<{ url: string; publicId: string }>;
+  remove(publicId: string): Promise<void>;
+}
+
+const cloudinaryPhotos: PhotoStore = { save: (photo) => uploadImageBuffer(photo, 'nexium-awards'), remove: destroyImage };
+
+/** A small square centred on the face, whatever was uploaded. */
+const headshot = (url: string | null) => url && url.replace('/upload/', '/upload/c_fill,g_face,w_480,h_480,q_auto,f_auto/');
 
 type Student = { id: string; matricNumber: string };
 
@@ -43,6 +56,7 @@ export class AwardService {
     private readonly push: Pick<PushNotificationService, 'broadcastToStudents'> = pushNotificationService,
     private readonly clock: () => Date = () => new Date(),
     private readonly classList: () => string[] = () => loadClassList().map((row) => row.matricNumber),
+    private readonly photos: PhotoStore = cloudinaryPhotos,
   ) {}
 
   private async cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
@@ -130,6 +144,10 @@ export class AwardService {
     return new Map((await this.people()).map((person) => [person.id, friendlyName(person.fullName)]));
   }
 
+  private async headshots(): Promise<Map<string, string | null>> {
+    return new Map((await this.people()).map((person) => [person.id, headshot(person.awardPhotoUrl)]));
+  }
+
   private async category(id: string) {
     const category = (await this.categories()).find((item) => item.id === id);
     if (!category) throw notFound('That category no longer exists.');
@@ -167,13 +185,14 @@ export class AwardService {
     const key = voterKey(student.id);
     const meId = await this.meId(student);
     const { idFor } = await this.directory();
-    const [categories, nominations, exclusions, finalists, votes, names, fits, winners] = await Promise.all([
+    const [categories, nominations, exclusions, finalists, votes, names, headshots, fits, winners] = await Promise.all([
       this.categories(),
       this.repo.myNominations(key),
       this.exclusions(),
       stage === 'voting' || stage === 'results' ? this.finalists() : Promise.resolve([]),
       stage === 'voting' || stage === 'results' ? this.repo.myVotes(key) : Promise.resolve([]),
       this.names(),
+      this.headshots(),
       this.fits(),
       stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
     ]);
@@ -200,7 +219,7 @@ export class AwardService {
           forMe: !!meId && fits(meId, category),
           optedOut: !!exclusions.get(`${category.id}:${meId}`)?.optedOut,
           finalists: finalists.filter((finalist) => finalist.categoryId === category.id)
-            .map((finalist) => ({ id: finalist.id, name: names.get(finalist.nomineeId) ?? 'Unknown' }))
+            .map((finalist) => ({ id: finalist.id, name: names.get(finalist.nomineeId) ?? 'Unknown', photoUrl: headshots.get(finalist.nomineeId) ?? null }))
             .sort((a, b) => a.name.localeCompare(b.name)),
           myVote: voted.get(category.id) ?? null,
           winners: winners.get(category.id) ?? null,
@@ -299,6 +318,22 @@ export class AwardService {
       this.categories(), this.shortlist(), this.finalists(), this.repo.suggestions(), this.repo.nominatorCount(), this.repo.voterCount(),
       stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
     ]);
+    const rows = categories.map((category) => {
+      const nominees = nomineesOf(category.id);
+      const chosen = finalists.filter((finalist) => finalist.categoryId === category.id).map((finalist) => finalist.nomineeId);
+      return {
+        id: category.id,
+        section: category.section,
+        title: category.title,
+        isHidden: category.isHidden,
+        forGender: category.forGender,
+        directEntryOnly: category.directEntryOnly,
+        nominees,
+        finalistIds: category.finalistsChosen ? chosen : suggestFinalists(nominees.filter((nominee) => !nominee.hidden)),
+        winners: winners.get(category.id) ?? null,
+      };
+    });
+    const inTheRunning = new Set(rows.filter((category) => !category.isHidden).flatMap((category) => category.finalistIds));
     return {
       stage,
       ...this.times(settings),
@@ -306,21 +341,11 @@ export class AwardService {
       nominators,
       voters,
       suggestions,
-      categories: categories.map((category) => {
-        const nominees = nomineesOf(category.id);
-        const chosen = finalists.filter((finalist) => finalist.categoryId === category.id).map((finalist) => finalist.nomineeId);
-        return {
-          id: category.id,
-          section: category.section,
-          title: category.title,
-          isHidden: category.isHidden,
-          forGender: category.forGender,
-          directEntryOnly: category.directEntryOnly,
-          nominees,
-          finalistIds: category.finalistsChosen ? chosen : suggestFinalists(nominees.filter((nominee) => !nominee.hidden)),
-          winners: winners.get(category.id) ?? null,
-        };
-      }),
+      categories: rows,
+      /** Each finalist once, however many awards they are up for, to add headshots. */
+      finalists: (await this.people()).filter((person) => inTheRunning.has(person.id))
+        .map((person) => ({ id: person.id, name: friendlyName(person.fullName), photoUrl: headshot(person.awardPhotoUrl) }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
     };
   }
 
@@ -407,6 +432,29 @@ export class AwardService {
     cacheDeletePrefix('awards:');
     await this.dropMisplacedFinalists();
     return { id, ...data };
+  }
+
+  /** Adds or replaces a headshot. Like marking, open pages pick it up on their next refresh. */
+  async setPhoto(id: string, file: { buffer: Buffer } | undefined) {
+    const person = (await this.people()).find((item) => item.id === id);
+    if (!person) throw notFound('That student is not on the class list.');
+    if (!file || !detectImageType(file.buffer)) throw badRequest('Choose a photo (JPG, PNG or WEBP).');
+    const saved = await this.photos.save(file.buffer);
+    await this.savePhoto(id, person.awardPhotoId, saved.url, saved.publicId);
+    return { id, photoUrl: headshot(saved.url) };
+  }
+
+  async removePhoto(id: string) {
+    const person = (await this.people()).find((item) => item.id === id);
+    if (!person) throw notFound('That student is not on the class list.');
+    await this.savePhoto(id, person.awardPhotoId, null, null);
+    return { id, photoUrl: null };
+  }
+
+  private async savePhoto(id: string, oldPhotoId: string | null, awardPhotoUrl: string | null, awardPhotoId: string | null) {
+    await this.repo.updatePerson(id, { awardPhotoUrl, awardPhotoId });
+    cacheDeletePrefix('awards:');
+    if (oldPhotoId) await this.photos.remove(oldPhotoId);
   }
 
   /** Before voting, finalists who turn out not to be in an award's group come off its list. */

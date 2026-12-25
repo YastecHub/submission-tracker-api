@@ -40,10 +40,10 @@ export class AwardRepository {
 
   /** Everyone on the class list. */
   people() {
-    return prisma.studentRoster.findMany({ select: { id: true, fullName: true, matricNumber: true, gender: true, isDirectEntry: true }, orderBy: { fullName: 'asc' } });
+    return prisma.studentRoster.findMany({ select: { id: true, fullName: true, matricNumber: true, gender: true, isDirectEntry: true, awardPhotoUrl: true, awardPhotoId: true }, orderBy: { fullName: 'asc' } });
   }
 
-  updatePerson(id: string, data: { gender?: string | null; isDirectEntry?: boolean }) {
+  updatePerson(id: string, data: { gender?: string | null; isDirectEntry?: boolean; awardPhotoUrl?: string | null; awardPhotoId?: string | null }) {
     return prisma.studentRoster.update({ where: { id }, data, select: { id: true } });
   }
 
