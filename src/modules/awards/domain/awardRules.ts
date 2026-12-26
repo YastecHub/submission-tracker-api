@@ -67,6 +67,15 @@ export function winnersOf(finalists: Array<{ id: string; votes: number }>): stri
   return top === 0 ? [] : finalists.filter((finalist) => finalist.votes === top).map((finalist) => finalist.id);
 }
 
+export const VOTES_SHOWN = 3;
+
+/** The votes students may see: the top three finalists (and anyone level with the third), never a zero. */
+export function shownVotes(finalists: Array<{ id: string; votes: number }>): Map<string, number> {
+  return new Map(finalists
+    .filter((finalist) => finalist.votes > 0 && finalists.filter((other) => other.votes > finalist.votes).length < VOTES_SHOWN)
+    .map((finalist) => [finalist.id, finalist.votes]));
+}
+
 const nameWords = (name: string) => new Set(name.toLowerCase().split(/[^\p{L}\p{N}'-]+/u).filter(Boolean));
 
 /**

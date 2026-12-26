@@ -1,7 +1,7 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { AwardService, voterKey } from '../src/modules/awards/application/awardService';
-import { audienceFromTitle, awardStage, duplicateEntries, fitsAudience, friendlyName, suggestFinalists, winnersOf } from '../src/modules/awards/domain/awardRules';
+import { audienceFromTitle, awardStage, duplicateEntries, fitsAudience, friendlyName, shownVotes, suggestFinalists, winnersOf } from '../src/modules/awards/domain/awardRules';
 import { cacheDeletePrefix } from '../src/utils/cache';
 
 const at = (iso: string) => new Date(iso);
@@ -130,9 +130,12 @@ test('the whole run: open, nominate, approve, vote, reveal', async () => {
 
   go(RESULTS);
   assert.equal((await service.forStudent(student(1))).categories[0].winners, null);
+  assert.ok((await service.forStudent(student(1))).categories[0].finalists.every((row) => row.votes === null), 'no votes before the reveal');
   assert.equal((await service.forStaff()).categories[0].winners, null, 'reps do not see winners early either');
   await service.reveal('c1');
-  assert.deepEqual((await service.forStudent(student(1))).categories.map((row) => row.winners), [['First4 Surname4'], null]);
+  assert.deepEqual((await service.forStudent(student(1))).categories.map((row) => [row.winners, row.winnerVotes]), [[['First4 Surname4'], 2], [null, null]]);
+  assert.equal((await service.forStaff()).categories[0].winnerVotes, 2);
+  assert.deepEqual((await service.forStudent(student(1))).categories[0].finalists.map((row) => [row.name, row.votes]), [['First3 Surname3', 1], ['First4 Surname4', 2]]);
 });
 
 test('answers and stored rows never say who nominated whom', async () => {
@@ -297,4 +300,12 @@ test('headshots: reps add one per finalist, voters see it, and a replaced one is
   await service.removePhoto('p2');
   assert.deepEqual(await finalists(), [null, null]);
   assert.deepEqual(removed, ['photo1', 'photo2']);
+});
+
+test('students see the votes of the top three only, never a low or zero count', () => {
+  const shown = (...votes: number[]) => [...shownVotes(votes.map((count, index) => ({ id: `f${index}`, votes: count })))].map(([id]) => id).join();
+  assert.equal(shown(9, 7, 5, 1), 'f0,f1,f2');
+  assert.equal(shown(9, 7, 5, 5, 2), 'f0,f1,f2,f3', 'level with the third');
+  assert.equal(shown(9, 0, 0), 'f0');
+  assert.equal(shown(0, 0), '');
 });

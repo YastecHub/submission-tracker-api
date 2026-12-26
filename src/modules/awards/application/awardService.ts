@@ -7,7 +7,7 @@ import logger from '../../../lib/logger';
 import { detectImageType } from '../../../shared/http/imageType';
 import { pushNotificationService, type PushNotificationService } from '../../notifications/pushNotificationService';
 import {
-  audienceFromTitle, awardStage, duplicateEntries, fitsAudience, friendlyName, MAX_FINALISTS, MAX_SUGGESTIONS_EACH, rankNominees, suggestFinalists, winnersOf, type AwardStage,
+  audienceFromTitle, awardStage, duplicateEntries, fitsAudience, friendlyName, MAX_FINALISTS, MAX_SUGGESTIONS_EACH, rankNominees, shownVotes, suggestFinalists, winnersOf, type AwardStage,
 } from '../domain/awardRules';
 import { loadClassList } from '../../elections/infrastructure/classList';
 import { awardRepository, type AwardRepository } from '../infrastructure/awardRepository';
@@ -19,6 +19,8 @@ export interface PhotoStore {
 }
 
 const cloudinaryPhotos: PhotoStore = { save: (photo) => uploadImageBuffer(photo, 'nexium-awards'), remove: destroyImage };
+
+interface RevealedAward { names: string[]; votes: number; shown: Map<string, number> }
 
 /** A small square centred on the face, whatever was uploaded. */
 const headshot = (url: string | null) => url && url.replace('/upload/', '/upload/c_fill,g_face,w_480,h_480,q_auto,f_auto/');
@@ -160,14 +162,17 @@ export class AwardService {
     return category;
   }
 
-  /** Winners' names, only for categories that have been revealed. */
-  private async revealedWinners(): Promise<Map<string, string[]>> {
+  /** Winners' names and how many votes each got, only for categories that have been revealed. */
+  private async revealedWinners(): Promise<Map<string, RevealedAward>> {
     return this.cached('winners', 60_000, async () => {
       const [categories, finalists, votes, names] = await Promise.all([this.categories(), this.finalists(), this.repo.voteCounts(), this.names()]);
       return new Map(categories.filter((category) => category.revealedAt).map((category) => {
         const mine = finalists.filter((finalist) => finalist.categoryId === category.id);
-        const winners = winnersOf(mine.map((finalist) => ({ id: finalist.id, votes: votes.get(finalist.id) ?? 0 })));
-        return [category.id, mine.filter((finalist) => winners.includes(finalist.id)).map((finalist) => names.get(finalist.nomineeId) ?? 'Unknown')];
+        const counted = mine.map((finalist) => ({ id: finalist.id, votes: votes.get(finalist.id) ?? 0 }));
+        const winners = winnersOf(counted);
+        const won = mine.filter((finalist) => winners.includes(finalist.id));
+        // Everyone who ties has the same number of votes.
+        return [category.id, { names: won.map((finalist) => names.get(finalist.nomineeId) ?? 'Unknown'), votes: won.length ? votes.get(won[0].id) ?? 0 : 0, shown: shownVotes(counted) }];
       }));
     });
   }
@@ -194,7 +199,7 @@ export class AwardService {
       this.names(),
       this.headshots(),
       this.fits(),
-      stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
+      stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, RevealedAward>()),
     ]);
     const nominated = new Map(nominations.map((row) => [row.categoryId, idFor(row.nomineeId)]));
     const voted = new Map(votes.map((row) => [row.categoryId, row.finalistId]));
@@ -219,10 +224,11 @@ export class AwardService {
           forMe: !!meId && fits(meId, category),
           optedOut: !!exclusions.get(`${category.id}:${meId}`)?.optedOut,
           finalists: finalists.filter((finalist) => finalist.categoryId === category.id)
-            .map((finalist) => ({ id: finalist.id, name: names.get(finalist.nomineeId) ?? 'Unknown', photoUrl: headshots.get(finalist.nomineeId) ?? null }))
+            .map((finalist) => ({ id: finalist.id, name: names.get(finalist.nomineeId) ?? 'Unknown', photoUrl: headshots.get(finalist.nomineeId) ?? null, votes: winners.get(category.id)?.shown.get(finalist.id) ?? null }))
             .sort((a, b) => a.name.localeCompare(b.name)),
           myVote: voted.get(category.id) ?? null,
-          winners: winners.get(category.id) ?? null,
+          winners: winners.get(category.id)?.names ?? null,
+          winnerVotes: winners.get(category.id)?.votes ?? null,
         };
       }),
     };
@@ -316,7 +322,7 @@ export class AwardService {
     const stage = awardStage(settings, this.clock());
     const [categories, nomineesOf, finalists, suggestions, nominators, voters, winners] = await Promise.all([
       this.categories(), this.shortlist(), this.finalists(), this.repo.suggestions(), this.repo.nominatorCount(), this.repo.voterCount(),
-      stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, string[]>()),
+      stage === 'results' ? this.revealedWinners() : Promise.resolve(new Map<string, RevealedAward>()),
     ]);
     const rows = categories.map((category) => {
       const nominees = nomineesOf(category.id);
@@ -330,7 +336,8 @@ export class AwardService {
         directEntryOnly: category.directEntryOnly,
         nominees,
         finalistIds: category.finalistsChosen ? chosen : suggestFinalists(nominees.filter((nominee) => !nominee.hidden)),
-        winners: winners.get(category.id) ?? null,
+        winners: winners.get(category.id)?.names ?? null,
+        winnerVotes: winners.get(category.id)?.votes ?? null,
       };
     });
     const inTheRunning = new Set(rows.filter((category) => !category.isHidden).flatMap((category) => category.finalistIds));
